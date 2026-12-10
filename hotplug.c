@@ -1,0 +1,1430 @@
+/*
+ * hotplug.c
+ *
+ * Parallel Nwipe Manager with Hot-Plug Auto-Wipe for ShredOS
+ * Uses ncurses with nwipe's classic blue/white TUI theme and Linux
+ * NETLINK_KOBJECT_UEVENT sockets for zero-dependency hot-plug detection.
+ */
+
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/netlink.h>
+#include <mntent.h>
+#include <ncurses.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define APP_TITLE "ShredOS Parallel Nwipe Manager 1.0"
+#define MAX_DRIVES 128
+#define MAX_CMDLINE 4096
+#define POLL_INTERVAL_SEC 1
+
+/* High-contrast nwipe color pairs */
+#define CP_DEFAULT   1  /* White on Blue (main canvas & box borders) */
+#define CP_HEADER    2  /* Blue on White (single top title & 2-line bottom footer) */
+#define CP_HIGHLIGHT 3  /* Black on White (selected menu row, high contrast) */
+#define CP_ACTIVE    4  /* Bold Yellow on Blue (active wiping status & values) */
+#define CP_DONE      5  /* Black on Green (high-contrast [DONE] badge) */
+#define CP_ERROR     6  /* White on Red (high-contrast [ERROR] / warning badge) */
+
+typedef enum {
+    STATE_UNUSED = 0,
+    STATE_STARTING,
+    STATE_INIT_PRNG,
+    STATE_WIPING,
+    STATE_COMPLETED,
+    STATE_FAILED
+} DriveState;
+
+typedef struct {
+    char dev_path[64];      /* e.g. /dev/sda */
+    char dev_name[32];      /* e.g. sda */
+    char info[128];         /* Size, Model */
+    char progress[256];     /* Latest parsed nwipe progress line */
+    char log_path[512];     /* Per-drive log file path */
+    pid_t pid;
+    DriveState state;
+    int exit_code;
+} DriveSlot;
+
+typedef struct {
+    const char *value;
+    const char *desc;
+} MenuOption;
+
+/* Global configuration */
+static char opt_method[64]   = "";
+static char opt_prng[64]     = "";
+static char opt_verify[64]   = "";
+static char opt_blanking[16] = ""; /* "yes", "no", or "" */
+static bool opt_force        = false;
+static char extra_args[16][64];
+static int extra_arg_count = 0;
+
+static char log_dir[256];
+static DriveSlot drives[MAX_DRIVES];
+static char protected_disks[32][32];
+static int protected_count = 0;
+static volatile sig_atomic_t keep_running = 1;
+
+/* ============================================================================
+ * Signal Handling & Cleanup
+ * ============================================================================ */
+static void handle_sigint(int sig) {
+    (void)sig;
+    keep_running = 0;
+}
+
+static bool is_exit_key(int ch) {
+    if (ch == 3) { /* Ctrl+C (ASCII ETX) */
+        keep_running = 0;
+        return true;
+    }
+    return false;
+}
+
+static void terminate_all_wipes(void) {
+    int active = 0;
+    for (int i = 0; i < MAX_DRIVES; i++) {
+        if (drives[i].state == STATE_STARTING ||
+            drives[i].state == STATE_INIT_PRNG ||
+            drives[i].state == STATE_WIPING) {
+            if (drives[i].pid > 0) {
+                kill(drives[i].pid, SIGTERM);
+                active++;
+            }
+        }
+    }
+
+    if (active == 0) return;
+
+    for (int attempt = 0; attempt < 20; attempt++) {
+        int remaining = 0;
+        for (int i = 0; i < MAX_DRIVES; i++) {
+            if (drives[i].state == STATE_STARTING ||
+                drives[i].state == STATE_INIT_PRNG ||
+                drives[i].state == STATE_WIPING) {
+                int status = 0;
+                pid_t r = waitpid(drives[i].pid, &status, WNOHANG);
+                if (r == 0) {
+                    remaining++;
+                } else {
+                    drives[i].state = STATE_FAILED;
+                }
+            }
+        }
+        if (remaining == 0) return;
+        usleep(100000);
+    }
+
+    for (int i = 0; i < MAX_DRIVES; i++) {
+        if (drives[i].state == STATE_STARTING ||
+            drives[i].state == STATE_INIT_PRNG ||
+            drives[i].state == STATE_WIPING) {
+            if (drives[i].pid > 0) {
+                kill(drives[i].pid, SIGKILL);
+                waitpid(drives[i].pid, NULL, 0);
+                drives[i].state = STATE_FAILED;
+            }
+        }
+    }
+}
+
+static void init_colors_nwipe(void) {
+    start_color();
+    use_default_colors();
+    init_pair(CP_DEFAULT,   COLOR_WHITE,  COLOR_BLUE);
+    init_pair(CP_HEADER,    COLOR_BLUE,   COLOR_WHITE);
+    init_pair(CP_HIGHLIGHT, COLOR_BLACK,  COLOR_WHITE);
+    init_pair(CP_ACTIVE,    COLOR_YELLOW, COLOR_BLUE);
+    init_pair(CP_DONE,      COLOR_BLACK,  COLOR_GREEN);
+    init_pair(CP_ERROR,     COLOR_WHITE,  COLOR_RED);
+}
+
+/* ============================================================================
+ * Option Parsing (Kernel Command Line & CLI Arguments)
+ * ============================================================================ */
+static void parse_single_token(const char *tok, const char *next_tok, int *consumed_next) {
+    *consumed_next = 0;
+    if (strcmp(tok, "--force") == 0 || strcmp(tok, "-f") == 0) {
+        opt_force = true;
+    } else if (strncmp(tok, "--method=", 9) == 0) {
+        snprintf(opt_method, sizeof(opt_method), "%s", tok + 9);
+    } else if ((strcmp(tok, "--method") == 0 || strcmp(tok, "-m") == 0) && next_tok) {
+        snprintf(opt_method, sizeof(opt_method), "%s", next_tok);
+        *consumed_next = 1;
+    } else if (strncmp(tok, "--prng=", 7) == 0) {
+        snprintf(opt_prng, sizeof(opt_prng), "%s", tok + 7);
+    } else if (strncmp(tok, "--PRNG-type=", 12) == 0) {
+        snprintf(opt_prng, sizeof(opt_prng), "%s", tok + 12);
+    } else if ((strcmp(tok, "--prng") == 0 || strcmp(tok, "--PRNG-type") == 0 || strcmp(tok, "-p") == 0) && next_tok) {
+        snprintf(opt_prng, sizeof(opt_prng), "%s", next_tok);
+        *consumed_next = 1;
+    } else if (strncmp(tok, "--verify=", 9) == 0) {
+        snprintf(opt_verify, sizeof(opt_verify), "%s", tok + 9);
+    } else if ((strcmp(tok, "--verify") == 0 || strcmp(tok, "-v") == 0) && next_tok) {
+        snprintf(opt_verify, sizeof(opt_verify), "%s", next_tok);
+        *consumed_next = 1;
+    } else if (strncmp(tok, "--blanking=", 11) == 0) {
+        const char *val = tok + 11;
+        if (strcasecmp(val, "off") == 0 || strcasecmp(val, "no") == 0 || strcmp(val, "0") == 0) {
+            strcpy(opt_blanking, "no");
+        } else {
+            strcpy(opt_blanking, "yes");
+        }
+    } else if (strcmp(tok, "--noblank") == 0) {
+        strcpy(opt_blanking, "no");
+    } else if (strcmp(tok, "--blanking") == 0) {
+        if (next_tok && next_tok[0] != '-') {
+            if (strcasecmp(next_tok, "off") == 0 || strcasecmp(next_tok, "no") == 0 || strcmp(next_tok, "0") == 0) {
+                strcpy(opt_blanking, "no");
+            } else {
+                strcpy(opt_blanking, "yes");
+            }
+            *consumed_next = 1;
+        } else {
+            strcpy(opt_blanking, "yes");
+        }
+    } else if (extra_arg_count < 16) {
+        snprintf(extra_args[extra_arg_count++], 64, "%s", tok);
+    }
+}
+
+static void parse_kernel_cmdline(void) {
+    FILE *fp = fopen("/proc/cmdline", "r");
+    if (!fp) return;
+
+    char line[MAX_CMDLINE];
+    if (!fgets(line, sizeof(line), fp)) {
+        fclose(fp);
+        return;
+    }
+    fclose(fp);
+
+    char *p = strstr(line, "nwipe_options=");
+    if (!p) return;
+    p += strlen("nwipe_options=");
+
+    char extracted[1024] = {0};
+    if (*p == '"') {
+        p++;
+        char *end = strchr(p, '"');
+        if (end) {
+            size_t len = (size_t)(end - p);
+            if (len >= sizeof(extracted)) len = sizeof(extracted) - 1;
+            strncpy(extracted, p, len);
+        }
+    } else {
+        size_t i = 0;
+        while (*p && !isspace((unsigned char)*p) && i < sizeof(extracted) - 1) {
+            extracted[i++] = *p++;
+        }
+    }
+
+    char *tokens[64];
+    int count = 0;
+    char *tok = strtok(extracted, " \t\r\n");
+    while (tok && count < 64) {
+        tokens[count++] = tok;
+        tok = strtok(NULL, " \t\r\n");
+    }
+
+    for (int i = 0; i < count; i++) {
+        int consumed = 0;
+        parse_single_token(tokens[i], (i + 1 < count) ? tokens[i + 1] : NULL, &consumed);
+        i += consumed;
+    }
+}
+
+/* ============================================================================
+ * Block Device, Mount & Protected Disk Detection
+ * ============================================================================ */
+static void normalize_base_disk(const char *dev, char *base, size_t base_sz) {
+    const char *slash = strrchr(dev, '/');
+    snprintf(base, base_sz, "%s", slash ? slash + 1 : dev);
+
+    size_t len = strlen(base);
+    if (strncmp(base, "nvme", 4) == 0 || strncmp(base, "mmcblk", 6) == 0) {
+        char *p_part = strrchr(base, 'p');
+        if (p_part && isdigit((unsigned char)*(p_part + 1))) {
+            *p_part = '\0';
+        }
+    } else {
+        while (len > 0 && isdigit((unsigned char)base[len - 1])) {
+            base[--len] = '\0';
+        }
+    }
+}
+
+static void add_protected_disk(const char *dev) {
+    char base[32];
+    normalize_base_disk(dev, base, sizeof(base));
+
+    if (base[0] == '\0') return;
+    for (int i = 0; i < protected_count; i++) {
+        if (strcmp(protected_disks[i], base) == 0) return;
+    }
+    if (protected_count < 32) {
+        snprintf(protected_disks[protected_count++], 32, "%s", base);
+    }
+}
+
+static void detect_protected_disks(void) {
+    FILE *fp = setmntent("/proc/mounts", "r");
+    if (fp) {
+        struct mntent *ent;
+        while ((ent = getmntent(fp)) != NULL) {
+            if (strcmp(ent->mnt_dir, "/") == 0 ||
+                strcmp(ent->mnt_dir, "/boot") == 0 ||
+                strcmp(ent->mnt_dir, "/mnt/boot") == 0) {
+                if (strncmp(ent->mnt_fsname, "/dev/", 5) == 0) {
+                    add_protected_disk(ent->mnt_fsname);
+                }
+            }
+        }
+        endmntent(fp);
+    }
+
+    DIR *d = opendir("/dev/disk/by-label");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strcasestr(de->d_name, "shredos") != NULL) {
+                char link_path[300], target[256];
+                snprintf(link_path, sizeof(link_path), "/dev/disk/by-label/%s", de->d_name);
+                ssize_t r = readlink(link_path, target, sizeof(target) - 1);
+                if (r > 0) {
+                    target[r] = '\0';
+                    add_protected_disk(target);
+                }
+            }
+        }
+        closedir(d);
+    }
+}
+
+static bool is_protected_disk(const char *dev_name) {
+    for (int i = 0; i < protected_count; i++) {
+        if (strcmp(protected_disks[i], dev_name) == 0) return true;
+    }
+    return false;
+}
+
+static bool is_disk_mounted(const char *dev_name) {
+    FILE *fp = setmntent("/proc/mounts", "r");
+    if (!fp) return false;
+
+    bool mounted = false;
+    struct mntent *ent;
+    while ((ent = getmntent(fp)) != NULL) {
+        if (strncmp(ent->mnt_fsname, "/dev/", 5) == 0) {
+            char base[32];
+            normalize_base_disk(ent->mnt_fsname, base, sizeof(base));
+            if (strcmp(base, dev_name) == 0) {
+                mounted = true;
+                break;
+            }
+        }
+    }
+    endmntent(fp);
+    return mounted;
+}
+
+static bool is_whole_disk_name(const char *name) {
+    if (strncmp(name, "loop", 4) == 0 || strncmp(name, "ram", 3) == 0 ||
+        strncmp(name, "sr", 2) == 0 || strncmp(name, "zram", 4) == 0 ||
+        strncmp(name, "dm-", 3) == 0 || strncmp(name, "md", 2) == 0) {
+        return false;
+    }
+    char sys_path[128];
+    snprintf(sys_path, sizeof(sys_path), "/sys/block/%s", name);
+    struct stat st;
+    return (stat(sys_path, &st) == 0 && S_ISDIR(st.st_mode));
+}
+
+static void read_sysfs_str(const char *path, char *out, size_t out_sz) {
+    out[0] = '\0';
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    if (fgets(out, (int)out_sz, fp)) {
+        size_t l = strlen(out);
+        while (l > 0 && isspace((unsigned char)out[l - 1])) {
+            out[--l] = '\0';
+        }
+    }
+    fclose(fp);
+}
+
+static void get_drive_info(const char *dev_name, char *out, size_t out_sz) {
+    char path[256], model[128], size_str[64];
+    unsigned long long sectors = 0;
+
+    snprintf(path, sizeof(path), "/sys/block/%s/device/model", dev_name);
+    read_sysfs_str(path, model, sizeof(model));
+    if (model[0] == '\0') strcpy(model, "Unknown Model");
+
+    snprintf(path, sizeof(path), "/sys/block/%s/size", dev_name);
+    read_sysfs_str(path, size_str, sizeof(size_str));
+    sectors = strtoull(size_str, NULL, 10);
+
+    double gb = (double)(sectors * 512ULL) / (1000.0 * 1000.0 * 1000.0);
+    if (gb >= 1000.0) {
+        snprintf(out, out_sz, "%.2f TB  %s", gb / 1000.0, model);
+    } else {
+        snprintf(out, out_sz, "%.1f GB  %s", gb, model);
+    }
+}
+
+/* ============================================================================
+ * Process Launching & Progress Parsing
+ * ============================================================================ */
+static void unmount_partitions(const char *dev_name) {
+    FILE *fp = setmntent("/proc/mounts", "r");
+    if (!fp) return;
+    char targets[32][256];
+    int count = 0;
+
+    struct mntent *ent;
+    while ((ent = getmntent(fp)) != NULL && count < 32) {
+        if (strncmp(ent->mnt_fsname, "/dev/", 5) == 0) {
+            char base[32];
+            normalize_base_disk(ent->mnt_fsname, base, sizeof(base));
+            if (strcmp(base, dev_name) == 0) {
+                snprintf(targets[count++], 256, "%s", ent->mnt_dir);
+            }
+        }
+    }
+    endmntent(fp);
+
+    for (int i = 0; i < count; i++) {
+        umount2(targets[i], MNT_DETACH);
+    }
+}
+
+static DriveSlot *find_or_alloc_slot(const char *dev_path) {
+    for (int i = 0; i < MAX_DRIVES; i++) {
+        if (drives[i].state != STATE_UNUSED && strcmp(drives[i].dev_path, dev_path) == 0) {
+            return &drives[i];
+        }
+    }
+    for (int i = 0; i < MAX_DRIVES; i++) {
+        if (drives[i].state == STATE_UNUSED) {
+            memset(&drives[i], 0, sizeof(DriveSlot));
+            return &drives[i];
+        }
+    }
+    return NULL;
+}
+
+static void start_wipe_drive(const char *dev_name) {
+    char dev_path[64];
+    snprintf(dev_path, sizeof(dev_path), "/dev/%s", dev_name);
+
+    DriveSlot *slot = find_or_alloc_slot(dev_path);
+    if (!slot) return;
+    if (slot->state == STATE_STARTING || slot->state == STATE_INIT_PRNG || slot->state == STATE_WIPING) {
+        return;
+    }
+
+    snprintf(slot->dev_path, sizeof(slot->dev_path), "%s", dev_path);
+    snprintf(slot->dev_name, sizeof(slot->dev_name), "%s", dev_name);
+    get_drive_info(dev_name, slot->info, sizeof(slot->info));
+    snprintf(slot->log_path, sizeof(slot->log_path), "%s/%s.log", log_dir, dev_name);
+    strcpy(slot->progress, "Starting nwipe...");
+
+    if (opt_force) {
+        unmount_partitions(dev_name);
+    }
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        setpgid(0, 0);
+
+        int fd = open(slot->log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            dup2(fd, STDOUT_FILENO);
+            dup2(fd, STDERR_FILENO);
+            close(fd);
+        }
+
+        char *argv[48];
+        int argc = 0;
+        char arg_method[96], arg_prng[96], arg_verify[96];
+
+        argv[argc++] = "nwipe";
+        argv[argc++] = "--nogui";
+        argv[argc++] = "--autonuke";
+
+        if (opt_method[0] != '\0') {
+            snprintf(arg_method, sizeof(arg_method), "--method=%s", opt_method);
+            argv[argc++] = arg_method;
+        }
+        if (opt_prng[0] != '\0') {
+            snprintf(arg_prng, sizeof(arg_prng), "--prng=%s", opt_prng);
+            argv[argc++] = arg_prng;
+        }
+        if (opt_verify[0] != '\0') {
+            snprintf(arg_verify, sizeof(arg_verify), "--verify=%s", opt_verify);
+            argv[argc++] = arg_verify;
+        }
+        if (strcmp(opt_blanking, "no") == 0) {
+            argv[argc++] = "--noblank";
+        }
+        for (int i = 0; i < extra_arg_count && argc < 45; i++) {
+            argv[argc++] = extra_args[i];
+        }
+        argv[argc++] = slot->dev_path;
+        argv[argc] = NULL;
+
+        execvp("nwipe", argv);
+        perror("execvp nwipe");
+        _exit(127);
+    } else if (pid > 0) {
+        slot->pid = pid;
+        slot->state = STATE_STARTING;
+    }
+}
+
+static bool log_indicates_wiping_started(const char *log_path) {
+    FILE *fp = fopen(log_path, "r");
+    if (!fp) return false;
+
+    char line[512];
+    bool started = false;
+    while (fgets(line, sizeof(line), fp)) {
+        if (strcasestr(line, "Invoking method") ||
+            strcasestr(line, "Starting round") ||
+            strcasestr(line, "Writing") ||
+            strcasestr(line, "Blanking") ||
+            strcasestr(line, "Verifying") ||
+            strcasestr(line, "round 1")) {
+            started = true;
+            break;
+        }
+    }
+    fclose(fp);
+    return started;
+}
+
+static void update_progress_from_log(DriveSlot *slot) {
+    FILE *fp = fopen(slot->log_path, "r");
+    if (!fp) return;
+
+    /* Seek near EOF so 1-second polling stays fast even on large logs */
+    if (fseek(fp, 0, SEEK_END) == 0) {
+        long sz = ftell(fp);
+        if (sz > 4096) {
+            fseek(fp, sz - 4096, SEEK_SET);
+            char discard[512];
+            if (!fgets(discard, sizeof(discard), fp)) {
+                fclose(fp);
+                return;
+            }
+        } else {
+            fseek(fp, 0, SEEK_SET);
+        }
+    }
+
+    char line[512];
+    char last_pct[512] = "";
+    char last_nonempty[512] = "";
+
+    while (fgets(line, sizeof(line), fp)) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) {
+            line[--l] = '\0';
+        }
+        if (l == 0) continue;
+
+        snprintf(last_nonempty, sizeof(last_nonempty), "%s", line);
+        if (strchr(line, '%') != NULL) {
+            snprintf(last_pct, sizeof(last_pct), "%s", line);
+        }
+    }
+    fclose(fp);
+
+    const char *chosen = (last_pct[0] != '\0') ? last_pct : last_nonempty;
+    if (chosen[0] == '\0') return;
+
+    const char *p = chosen;
+    if (*p == '[') {
+        const char *close_b = strchr(p, ']');
+        if (close_b) {
+            p = close_b + 1;
+            while (*p == ' ' || *p == '\t') p++;
+            if (strncmp(p, "info:", 5) == 0) p += 5;
+            else if (strncmp(p, "notice:", 7) == 0) p += 7;
+            while (*p == ' ' || *p == '\t') p++;
+        }
+    }
+    snprintf(slot->progress, sizeof(slot->progress), "%s", p);
+}
+
+/* ============================================================================
+ * ncurses TUI Chrome & Box Drawing (nwipe Style with "More" Indicators)
+ * ============================================================================ */
+static void print_centered(int y, int x_start, int width, const char *text) {
+    int len = (int)strlen(text);
+    int x = x_start + (width - len) / 2;
+    if (x < x_start) x = x_start;
+    mvprintw(y, x, "%.*s", width, text);
+}
+
+static void draw_box_panel(int top, int left, int height, int width,
+                           const char *title, bool focused,
+                           bool more_top, bool more_bottom) {
+    if (height < 2 || width < 4) return;
+
+    attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+    mvaddch(top, left, ACS_ULCORNER);
+    mvhline(top, left + 1, ACS_HLINE, width - 2);
+    mvaddch(top, left + width - 1, ACS_URCORNER);
+
+    for (int y = top + 1; y < top + height - 1; y++) {
+        mvaddch(y, left, ACS_VLINE);
+        mvaddch(y, left + width - 1, ACS_VLINE);
+    }
+
+    mvaddch(top + height - 1, left, ACS_LLCORNER);
+    mvhline(top + height - 1, left + 1, ACS_HLINE, width - 2);
+    mvaddch(top + height - 1, left + width - 1, ACS_LRCORNER);
+
+    int title_end = left + 2;
+    if (title && title[0] != '\0') {
+        char label[128];
+        snprintf(label, sizeof(label), " %s ", title);
+        int llen = (int)strlen(label);
+        if (llen < width - 4) {
+            int tx = left + (width - llen) / 2;
+            mvprintw(top, tx, "%s", label);
+            title_end = tx + llen;
+        }
+    }
+
+    if (focused && width > 32) {
+        const char *f_tag = "[SCROLL FOCUS]";
+        int flen = (int)strlen(f_tag);
+        if (left + 2 + flen < (left + (width / 2) - 10)) {
+            attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+            mvprintw(top, left + 2, "%s", f_tag);
+            attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+        }
+    }
+
+    /* nwipe-style "More" markers on top-right and bottom-right borders */
+    if (more_top && width > 16) {
+        int mx = left + width - 9;
+        if (mx > title_end + 1) {
+            attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+            mvprintw(top, mx, " More ");
+            attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+        }
+    }
+
+    if (more_bottom && width > 16) {
+        int mx = left + width - 9;
+        attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+        mvprintw(top + height - 1, mx, " More ");
+        attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+    }
+
+    attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+}
+
+static void draw_chrome(const char *footer_line1, const char *footer_line2) {
+    int rows, cols;
+    getmaxyx(stdscr, rows, cols);
+    bkgd(COLOR_PAIR(CP_DEFAULT));
+    erase();
+
+    /* Single centered title bar at top + two-line hotkey help bar at bottom */
+    attron(COLOR_PAIR(CP_HEADER) | A_BOLD);
+    mvhline(0, 0, ' ', cols);
+    print_centered(0, 0, cols, APP_TITLE);
+
+    mvhline(rows - 2, 0, ' ', cols);
+    if (footer_line1 && footer_line1[0] != '\0') {
+        print_centered(rows - 2, 0, cols, footer_line1);
+    }
+
+    mvhline(rows - 1, 0, ' ', cols);
+    if (footer_line2 && footer_line2[0] != '\0') {
+        print_centered(rows - 1, 0, cols, footer_line2);
+    }
+    attroff(COLOR_PAIR(CP_HEADER) | A_BOLD);
+}
+
+static void draw_options_box(int top, int left, int width, bool include_logs) {
+    int height = include_logs ? 5 : 4;
+    draw_box_panel(top, left, height, width, "Options", false, false, false);
+
+    int inner_w = width - 4;
+    int col2_x = left + 2 + (inner_w / 2);
+
+    attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+    mvprintw(top + 1, left + 2, "Method:   ");
+    attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+    printw("%-20s", opt_method[0] ? opt_method : "default");
+    attroff(COLOR_PAIR(CP_ACTIVE));
+
+    mvprintw(top + 1, col2_x, "PRNG:     ");
+    attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+    printw("%-24s", opt_prng[0] ? opt_prng : "default");
+    attroff(COLOR_PAIR(CP_ACTIVE));
+
+    mvprintw(top + 2, left + 2, "Verify:   ");
+    attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+    printw("%-20s", opt_verify[0] ? opt_verify : "default");
+    attroff(COLOR_PAIR(CP_ACTIVE));
+
+    mvprintw(top + 2, col2_x, "Blanking: ");
+    attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+    printw("%-12s  Force: %s",
+           opt_blanking[0] ? opt_blanking : "default",
+           opt_force ? "YES" : "NO");
+    attroff(COLOR_PAIR(CP_ACTIVE));
+
+    if (include_logs) {
+        mvprintw(top + 3, left + 2, "Logs:     ");
+        attroff(A_BOLD);
+        attron(COLOR_PAIR(CP_DEFAULT));
+        mvprintw(top + 3, left + 12, "%.*s", inner_w - 10, log_dir);
+    }
+    attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+}
+
+static void run_option_menu(const char *title, char *target_buf, size_t buf_sz,
+                            const MenuOption *opts, int opt_count) {
+    int cursor = 0;
+    for (int i = 0; i < opt_count; i++) {
+        if (strcmp(target_buf, opts[i].value) == 0) {
+            cursor = i + 1;
+            break;
+        }
+    }
+
+    while (keep_running) {
+        int rows, cols;
+        getmaxyx(stdscr, rows, cols);
+        (void)rows;
+
+        draw_chrome("Up/Down or 0-9=Select   Enter=Confirm",
+                    "Ctrl+C=Quit");
+
+        int total_items = opt_count + 1;
+        int box_w = (cols > 78) ? 76 : cols - 4;
+        int box_l = (cols - box_w) / 2;
+        int box_t = 2;
+        int box_h = total_items + 2;
+
+        draw_box_panel(box_t, box_l, box_h, box_w, title, false, false, false);
+
+        for (int idx = 0; idx < total_items; idx++) {
+            int y = box_t + 1 + idx;
+            const char *val = (idx == 0) ? "default" : opts[idx - 1].value;
+            const char *desc = (idx == 0) ? "Let nwipe choose default" : opts[idx - 1].desc;
+
+            if (idx == cursor) {
+                attron(COLOR_PAIR(CP_HIGHLIGHT) | A_BOLD);
+                mvhline(y, box_l + 2, ' ', box_w - 4);
+                mvprintw(y, box_l + 3, "[%d] %-24s  %s", idx, val, desc);
+                attroff(COLOR_PAIR(CP_HIGHLIGHT) | A_BOLD);
+            } else {
+                attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+                mvprintw(y, box_l + 3, "[%d] %-24s  %s", idx, val, desc);
+                attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+            }
+        }
+        refresh();
+
+        int ch = getch();
+        if (is_exit_key(ch)) return;
+
+        if (ch == KEY_UP || ch == 'k') {
+            cursor = (cursor - 1 + total_items) % total_items;
+        } else if (ch == KEY_DOWN || ch == 'j') {
+            cursor = (cursor + 1) % total_items;
+        } else if (ch >= '0' && ch <= '9') {
+            int num = ch - '0';
+            if (num < total_items) {
+                cursor = num;
+                snprintf(target_buf, buf_sz, "%s", (cursor == 0) ? "" : opts[cursor - 1].value);
+                return;
+            }
+        } else if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
+            snprintf(target_buf, buf_sz, "%s", (cursor == 0) ? "" : opts[cursor - 1].value);
+            return;
+        }
+    }
+}
+
+static void step0_startup_countdown(void) {
+    static const MenuOption methods[] = {
+        {"zero",       "Quick zero fill (1 pass)"},
+        {"dodshort",   "DoD 5220.22-M short (3 passes)"},
+        {"dod522022m", "DoD 5220.22-M full (7 passes)"},
+        {"gutmann",    "Gutmann method (35 passes)"},
+        {"ops2",       "RCMP TSSIT OPS-II (8 passes)"},
+        {"random",     "PRNG stream (1 pass)"},
+        {"is5",        "HMG IS5 enhanced (3 passes)"},
+        {"bruce7",     "Schneier Bruce7 (7 passes)"}
+    };
+    static const MenuOption prngs[] = {
+        {"mersenne",                "Mersenne Twister"},
+        {"twister",                 "Mersenne Twister alias"},
+        {"isaac",                   "ISAAC CSPRNG (32-bit)"},
+        {"isaac64",                 "ISAAC-64 CSPRNG (64-bit)"},
+        {"add_lagg_fibonacci_prng", "Additive Lagged Fibonacci"},
+        {"xoroshiro256_prng",       "Xoroshiro-256"},
+        {"splitmix64",              "SplitMix64 (64-bit)"},
+        {"aes_ctr_prng",            "AES-256-CTR (CSPRNG)"},
+        {"chacha20",                "ChaCha20 (CSPRNG)"}
+    };
+    static const MenuOption verifies[] = {
+        {"off",  "No verification"},
+        {"last", "Verify final pass only"},
+        {"all",  "Verify every pass"}
+    };
+    static const MenuOption blankings[] = {
+        {"yes", "Perform final zero blanking pass"},
+        {"no",  "Disable final blanking (--noblank)"}
+    };
+
+    bool customize = false;
+    timeout(1000);
+
+    for (int sec = 5; sec > 0 && keep_running; sec--) {
+        int rows, cols;
+        getmaxyx(stdscr, rows, cols);
+
+        draw_chrome("c=Configure Wipe Options   Enter=Continue Now",
+                    "Ctrl+C=Quit");
+
+        int box_w = cols - 2;
+        draw_options_box(1, 1, box_w, true);
+
+        int info_h = rows - 8;
+        if (info_h < 5) info_h = 5;
+        draw_box_panel(6, 1, info_h, box_w, "Startup", false, false, false);
+
+        attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+        mvprintw(8, 4, "Review active wipe settings above.");
+        mvprintw(9, 4, "Mounted drives are %s.",
+                 opt_force ? "UNLOCKED (--force enabled)" : "LOCKED (pass --force to unlock)");
+        attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+
+        attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+        mvprintw(11, 4, "Press 'c' to customize options, or Enter to continue (auto-continuing in %ds)...", sec);
+        attroff(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+        refresh();
+
+        int ch = getch();
+        if (ch != ERR) {
+            if (is_exit_key(ch)) break;
+            if (ch == 'c' || ch == 'C') {
+                customize = true;
+            }
+            break;
+        }
+    }
+
+    timeout(-1);
+
+    if (customize && keep_running) {
+        run_option_menu("Select Wipe Method", opt_method, sizeof(opt_method), methods, 8);
+        if (!keep_running) return;
+        run_option_menu("Select PRNG Type", opt_prng, sizeof(opt_prng), prngs, 9);
+        if (!keep_running) return;
+        run_option_menu("Select Verification Mode", opt_verify, sizeof(opt_verify), verifies, 3);
+        if (!keep_running) return;
+        run_option_menu("Select Final Blanking Pass", opt_blanking, sizeof(opt_blanking), blankings, 2);
+    }
+}
+
+static void step1_drive_selection(void) {
+    char avail_names[MAX_DRIVES][32];
+    char avail_info[MAX_DRIVES][128];
+    bool is_mounted[MAX_DRIVES] = {false};
+    bool selected[MAX_DRIVES] = {false};
+    int count = 0;
+
+    DIR *d = opendir("/sys/block");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL && count < MAX_DRIVES) {
+            if (de->d_name[0] == '.') continue;
+            if (strlen(de->d_name) >= sizeof(avail_names[0])) continue;
+            if (!is_whole_disk_name(de->d_name)) continue;
+            if (is_protected_disk(de->d_name)) continue;
+
+            snprintf(avail_names[count], sizeof(avail_names[count]), "%s", de->d_name);
+            get_drive_info(de->d_name, avail_info[count], sizeof(avail_info[count]));
+            is_mounted[count] = is_disk_mounted(de->d_name);
+            count++;
+        }
+        closedir(d);
+    }
+
+    for (int i = 0; i < count - 1; i++) {
+        for (int j = i + 1; j < count; j++) {
+            if (strcmp(avail_names[i], avail_names[j]) > 0) {
+                char tmp_n[32], tmp_i[128];
+                bool tmp_m;
+                strcpy(tmp_n, avail_names[i]);
+                strcpy(avail_names[i], avail_names[j]);
+                strcpy(avail_names[j], tmp_n);
+                strcpy(tmp_i, avail_info[i]);
+                strcpy(avail_info[i], avail_info[j]);
+                strcpy(avail_info[j], tmp_i);
+                tmp_m = is_mounted[i];
+                is_mounted[i] = is_mounted[j];
+                is_mounted[j] = tmp_m;
+            }
+        }
+    }
+
+    if (count == 0) return;
+
+    int cursor = 0;
+    int scroll_offset = 0;
+    char status_msg[128] = "";
+
+    while (keep_running) {
+        int rows, cols;
+        getmaxyx(stdscr, rows, cols);
+
+        draw_chrome("S=Start   Space=Select   a=All   n=None",
+                    "Up/Down/PgUp/PgDn=Scroll   Ctrl+C=Quit");
+
+        int box_w = cols - 2;
+        draw_options_box(1, 1, box_w, false);
+
+        int list_top = 5;
+        int list_h = rows - list_top - 2;
+        if (list_h < 6) list_h = 6;
+
+        /* Reserve bottom row of box for status_msg or persistent hot-plug warning */
+        int visible_rows = list_h - 5;
+        if (visible_rows < 1) visible_rows = 1;
+
+        if (cursor < scroll_offset) {
+            scroll_offset = cursor;
+        } else if (cursor >= scroll_offset + visible_rows) {
+            scroll_offset = cursor - visible_rows + 1;
+        }
+        if (scroll_offset < 0) scroll_offset = 0;
+
+        bool more_top = (scroll_offset > 0);
+        bool more_bottom = (scroll_offset + visible_rows < count);
+
+        char box_title[64];
+        snprintf(box_title, sizeof(box_title), "Disks Available for Wiping (%d)", count);
+        draw_box_panel(list_top, 1, list_h, box_w, box_title, false, more_top, more_bottom);
+
+        attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+        if (opt_force) {
+            mvprintw(list_top + 1, 3, "Select drives to wipe (--force active: mounted drives are unlocked):");
+        } else {
+            mvprintw(list_top + 1, 3, "Select drives to wipe (mounted drives are locked; use --force to unlock):");
+        }
+        attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+
+        for (int r = 0; r < visible_rows && (scroll_offset + r) < count; r++) {
+            int i = scroll_offset + r;
+            int y = list_top + 3 + r;
+            bool locked = (is_mounted[i] && !opt_force);
+            const char *mount_tag = is_mounted[i] ? " [MOUNTED]" : "";
+
+            if (i == cursor) {
+                attron(COLOR_PAIR(CP_HIGHLIGHT) | A_BOLD);
+                mvhline(y, 3, ' ', box_w - 6);
+                mvprintw(y, 4, ">[%c] /dev/%-10s  %.*s%s",
+                         locked ? '-' : (selected[i] ? 'X' : ' '),
+                         avail_names[i], box_w - 34, avail_info[i], mount_tag);
+                attroff(COLOR_PAIR(CP_HIGHLIGHT) | A_BOLD);
+            } else if (locked) {
+                attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+                mvprintw(y, 4, " [-] /dev/%-10s  %.*s%s",
+                         avail_names[i], box_w - 34, avail_info[i], mount_tag);
+                attroff(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+            } else {
+                attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+                mvprintw(y, 4, " [%c] /dev/%-10s  %.*s%s",
+                         selected[i] ? 'X' : ' ',
+                         avail_names[i], box_w - 34, avail_info[i], mount_tag);
+                attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+            }
+        }
+
+        attron(COLOR_PAIR(CP_ERROR) | A_BOLD);
+        if (status_msg[0] != '\0') {
+            mvprintw(list_top + list_h - 2, 3, " %.*s ", box_w - 8, status_msg);
+        } else {
+            mvprintw(list_top + list_h - 2, 3,
+                     " %.*s ", box_w - 8,
+                     "WARNING: Pressing S enables hot-plug auto-wipe (inserted drives wipe immediately).");
+        }
+        attroff(COLOR_PAIR(CP_ERROR) | A_BOLD);
+
+        refresh();
+
+        int ch = getch();
+        if (ch == KEY_RESIZE) {
+            continue;
+        }
+        if (is_exit_key(ch)) return;
+
+        status_msg[0] = '\0';
+        if (ch == KEY_UP || ch == 'k') {
+            cursor = (cursor - 1 + count) % count;
+        } else if (ch == KEY_DOWN || ch == 'j') {
+            cursor = (cursor + 1) % count;
+        } else if (ch == KEY_PPAGE) {
+            cursor -= visible_rows;
+            if (cursor < 0) cursor = 0;
+        } else if (ch == KEY_NPAGE) {
+            cursor += visible_rows;
+            if (cursor >= count) cursor = count - 1;
+        } else if (ch == ' ') {
+            if (is_mounted[cursor] && !opt_force) {
+                snprintf(status_msg, sizeof(status_msg),
+                         "/dev/%s is mounted and cannot be selected without --force.", avail_names[cursor]);
+            } else {
+                selected[cursor] = !selected[cursor];
+            }
+        } else if (ch == 'a' || ch == 'A') {
+            int skipped = 0;
+            for (int i = 0; i < count; i++) {
+                if (is_mounted[i] && !opt_force) {
+                    skipped++;
+                } else {
+                    selected[i] = true;
+                }
+            }
+            if (skipped > 0) {
+                snprintf(status_msg, sizeof(status_msg),
+                         "Selected unmounted drives (%d mounted drive(s) skipped; use --force to include).", skipped);
+            }
+        } else if (ch == 'n' || ch == 'N') {
+            for (int i = 0; i < count; i++) selected[i] = false;
+        } else if (ch == 's') {
+            snprintf(status_msg, sizeof(status_msg),
+                     "Press Shift+S (capital S) to start wiping.");
+        } else if (ch == 'S') {
+            for (int i = 0; i < count; i++) {
+                if (selected[i] && (!is_mounted[i] || opt_force)) {
+                    start_wipe_drive(avail_names[i]);
+                }
+            }
+            return;
+        }
+    }
+}
+
+/* ============================================================================
+ * Netlink Uevent Hot-Plug Handling
+ * ============================================================================ */
+static int open_udev_netlink(void) {
+    int sock = socket(PF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT);
+    if (sock < 0) return -1;
+
+    struct sockaddr_nl addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.nl_family = AF_NETLINK;
+    addr.nl_pid = getpid();
+    addr.nl_groups = 1;
+
+    if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(sock);
+        return -1;
+    }
+    return sock;
+}
+
+static void process_netlink_events(int nl_sock) {
+    if (nl_sock < 0) return;
+
+    char buf[4096];
+    ssize_t len;
+    while ((len = recv(nl_sock, buf, sizeof(buf) - 1, 0)) > 0) {
+        buf[len] = '\0';
+        const char *action = NULL;
+        const char *subsys = NULL;
+        const char *devname = NULL;
+        const char *devtype = NULL;
+
+        ssize_t pos = 0;
+        while (pos < len) {
+            const char *kv = buf + pos;
+            if (strncmp(kv, "ACTION=", 7) == 0) action = kv + 7;
+            else if (strncmp(kv, "SUBSYSTEM=", 10) == 0) subsys = kv + 10;
+            else if (strncmp(kv, "DEVNAME=", 8) == 0) devname = kv + 8;
+            else if (strncmp(kv, "DEVTYPE=", 8) == 0) devtype = kv + 8;
+            pos += (ssize_t)strlen(kv) + 1;
+        }
+
+        if (action && subsys && devname && strcmp(subsys, "block") == 0) {
+            if (devtype && strcmp(devtype, "disk") != 0) continue;
+
+            if (strcmp(action, "add") == 0) {
+                usleep(500000);
+                if (is_whole_disk_name(devname) && !is_protected_disk(devname)) {
+                    if (!is_disk_mounted(devname) || opt_force) {
+                        start_wipe_drive(devname);
+                    }
+                }
+            } else if (strcmp(action, "remove") == 0) {
+                char dev_path[64];
+                snprintf(dev_path, sizeof(dev_path), "/dev/%s", devname);
+                for (int i = 0; i < MAX_DRIVES; i++) {
+                    if ((drives[i].state == STATE_COMPLETED || drives[i].state == STATE_FAILED) &&
+                        strcmp(drives[i].dev_path, dev_path) == 0) {
+                        drives[i].state = STATE_UNUSED;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* ============================================================================
+ * Step 2: Live Monitoring & Hot-Plug Dashboard Loop (Scrollable Panes)
+ * ============================================================================ */
+static void step2_monitor_dashboard(int nl_sock) {
+    time_t last_poll = 0;
+    int active_offset = 0;
+    int ready_offset = 0;
+    int focused_pane = 0; /* 0 = Active Wipes, 1 = Ready for Removal */
+
+    while (keep_running) {
+        process_netlink_events(nl_sock);
+
+        time_t now = time(NULL);
+        if (now - last_poll >= POLL_INTERVAL_SEC) {
+            last_poll = now;
+
+            for (int i = 0; i < MAX_DRIVES; i++) {
+                if (drives[i].state != STATE_STARTING &&
+                    drives[i].state != STATE_INIT_PRNG &&
+                    drives[i].state != STATE_WIPING) {
+                    continue;
+                }
+
+                int status = 0;
+                pid_t r = waitpid(drives[i].pid, &status, WNOHANG);
+                if (r == 0) {
+                    if (log_indicates_wiping_started(drives[i].log_path)) {
+                        drives[i].state = STATE_WIPING;
+                        kill(drives[i].pid, SIGUSR1);
+                    } else {
+                        drives[i].state = STATE_INIT_PRNG;
+                    }
+                } else if (r == drives[i].pid) {
+                    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+                        drives[i].state = STATE_COMPLETED;
+                        drives[i].exit_code = 0;
+                    } else {
+                        drives[i].state = STATE_FAILED;
+                        drives[i].exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+                    }
+                }
+            }
+
+            usleep(50000);
+
+            for (int i = 0; i < MAX_DRIVES; i++) {
+                if (drives[i].state == STATE_STARTING ||
+                    drives[i].state == STATE_INIT_PRNG ||
+                    drives[i].state == STATE_WIPING) {
+                    update_progress_from_log(&drives[i]);
+                }
+            }
+        }
+
+        /* Build index lists for Active and Ready drives */
+        int active_idx[MAX_DRIVES];
+        int active_count = 0;
+        int ready_idx[MAX_DRIVES];
+        int ready_count = 0;
+
+        for (int i = 0; i < MAX_DRIVES; i++) {
+            if (drives[i].state == STATE_STARTING ||
+                drives[i].state == STATE_INIT_PRNG ||
+                drives[i].state == STATE_WIPING) {
+                active_idx[active_count++] = i;
+            } else if (drives[i].state == STATE_COMPLETED ||
+                       drives[i].state == STATE_FAILED) {
+                ready_idx[ready_count++] = i;
+            }
+        }
+
+        int rows, cols;
+        getmaxyx(stdscr, rows, cols);
+
+        draw_chrome("Up/Down/PgUp/PgDn=Scroll   Tab=Switch Box   Hot-Plug: ACTIVE",
+                    "WARNING: Inserting a drive into a bay IMMEDIATELY wipes it!   Ctrl+C=Quit");
+
+        /* Upper Options box is fixed at rows 1..5 (height 5) */
+        int box_w = cols - 2;
+        draw_options_box(1, 1, box_w, true);
+
+        /* Allocate remaining space while preserving BOTH boxes even on small windows */
+        int rem_rows = rows - 8; /* rows 6 .. rows-3 */
+        int ready_h = 0;
+        int active_h = 0;
+
+        if (rem_rows >= 7) {
+            ready_h = rem_rows / 3;
+            if (ready_h < 3) ready_h = 3;
+            active_h = rem_rows - ready_h;
+            if (active_h < 4) {
+                active_h = 4;
+                ready_h = rem_rows - active_h;
+            }
+        } else if (rem_rows >= 3) {
+            ready_h = 3;
+            active_h = rem_rows - ready_h;
+        } else {
+            active_h = rem_rows;
+            ready_h = 0;
+        }
+
+        /* Active Wipes Box (each drive occupies 2 lines) */
+        int active_cap = 1;
+        if (active_h >= 3) {
+            int active_inner_rows = active_h - 2;
+            active_cap = active_inner_rows / 2;
+            if (active_cap < 1) active_cap = 1;
+
+            if (active_offset > active_count - active_cap) {
+                active_offset = active_count - active_cap;
+            }
+            if (active_offset < 0) active_offset = 0;
+
+            bool active_more_top = (active_offset > 0);
+            bool active_more_bot = (active_offset + active_cap < active_count);
+
+            char active_title[64];
+            snprintf(active_title, sizeof(active_title), "Active Wipes (%d)", active_count);
+            draw_box_panel(6, 1, active_h, box_w, active_title,
+                           (focused_pane == 0), active_more_top, active_more_bot);
+
+            if (active_count == 0) {
+                int banner_w = box_w - 6;
+                if (banner_w > 4) {
+                    const char *warn1 = "WARNING: HOT-PLUG AUTO-WIPE IS ARMED!";
+                    const char *warn2 = "Any drive inserted into a hot-plug bay will IMMEDIATELY begin wiping!";
+                    int start_y = (active_h >= 5) ? 8 : 7;
+
+                    attron(COLOR_PAIR(CP_ERROR) | A_BOLD);
+                    mvhline(start_y, 3, ' ', banner_w);
+                    print_centered(start_y, 3, banner_w, warn1);
+
+                    if (start_y + 1 < 6 + active_h - 1) {
+                        mvhline(start_y + 1, 3, ' ', banner_w);
+                        print_centered(start_y + 1, 3, banner_w, warn2);
+                    }
+                    attroff(COLOR_PAIR(CP_ERROR) | A_BOLD);
+                }
+            } else {
+                int y = 7;
+                for (int k = 0; k < active_cap && (active_offset + k) < active_count; k++) {
+                    int idx = active_idx[active_offset + k];
+                    const char *badge = (drives[idx].state == STATE_WIPING) ? "WIPING" :
+                                        (drives[idx].state == STATE_INIT_PRNG) ? "INITIALISING PRNG" : "STARTING";
+                    attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+                    mvprintw(y, 3, "[%s]", badge);
+                    attroff(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+
+                    attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+                    mvprintw(y, 23, "%-12s (%.*s)", drives[idx].dev_path, box_w - 38, drives[idx].info);
+                    attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+                    y++;
+
+                    if (y < 6 + active_h - 1) {
+                        attron(COLOR_PAIR(CP_DEFAULT));
+                        mvprintw(y, 12, "-> %.*s", box_w - 16, drives[idx].progress);
+                        attroff(COLOR_PAIR(CP_DEFAULT));
+                        y++;
+                    }
+                }
+            }
+        }
+
+        /* Ready for Removal Box (each drive occupies 1 line) */
+        int ready_top = 6 + active_h;
+        int ready_cap = 1;
+        if (ready_h >= 3) {
+            ready_cap = ready_h - 2;
+            if (ready_cap < 1) ready_cap = 1;
+
+            if (ready_offset > ready_count - ready_cap) {
+                ready_offset = ready_count - ready_cap;
+            }
+            if (ready_offset < 0) ready_offset = 0;
+
+            bool ready_more_top = (ready_offset > 0);
+            bool ready_more_bot = (ready_offset + ready_cap < ready_count);
+
+            char ready_title[80];
+            snprintf(ready_title, sizeof(ready_title),
+                     "Ready for Removal - Swap Drives Now (%d)", ready_count);
+            draw_box_panel(ready_top, 1, ready_h, box_w, ready_title,
+                           (focused_pane == 1), ready_more_top, ready_more_bot);
+
+            if (ready_count == 0) {
+                attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+                mvprintw(ready_top + 1, 3, "No finished drives awaiting removal.");
+                attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+            } else {
+                int ry = ready_top + 1;
+                for (int k = 0; k < ready_cap && (ready_offset + k) < ready_count; k++) {
+                    int idx = ready_idx[ready_offset + k];
+                    if (drives[idx].state == STATE_COMPLETED) {
+                        attron(COLOR_PAIR(CP_DONE) | A_BOLD);
+                        mvprintw(ry, 3, " DONE ");
+                        attroff(COLOR_PAIR(CP_DONE) | A_BOLD);
+
+                        attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+                        mvprintw(ry, 11, "%-12s (%.*s) - COMPLETED",
+                                 drives[idx].dev_path, box_w - 38, drives[idx].info);
+                        attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+                    } else {
+                        attron(COLOR_PAIR(CP_ERROR) | A_BOLD);
+                        mvprintw(ry, 3, " ERROR ");
+                        attroff(COLOR_PAIR(CP_ERROR) | A_BOLD);
+
+                        attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+                        mvprintw(ry, 11, "%-12s (%.*s) - FAILED (Exit: %d)",
+                                 drives[idx].dev_path, box_w - 46, drives[idx].info,
+                                 drives[idx].exit_code);
+                        attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+                    }
+                    ry++;
+                }
+            }
+        }
+
+        refresh();
+        timeout(250);
+        int ch = getch();
+        if (ch == KEY_RESIZE) {
+            continue;
+        }
+        if (is_exit_key(ch)) {
+            break;
+        }
+
+        if (ch == '\t' || ch == KEY_BTAB) {
+            focused_pane = 1 - focused_pane;
+        } else if (ch == '1') {
+            focused_pane = 0;
+        } else if (ch == '2') {
+            focused_pane = 1;
+        } else if (ch == KEY_UP || ch == 'k') {
+            if (focused_pane == 0 && active_offset > 0) active_offset--;
+            else if (focused_pane == 1 && ready_offset > 0) ready_offset--;
+        } else if (ch == KEY_DOWN || ch == 'j') {
+            if (focused_pane == 0 && active_offset + active_cap < active_count) active_offset++;
+            else if (focused_pane == 1 && ready_offset + ready_cap < ready_count) ready_offset++;
+        } else if (ch == KEY_PPAGE) {
+            if (focused_pane == 0) {
+                active_offset -= active_cap;
+                if (active_offset < 0) active_offset = 0;
+            } else {
+                ready_offset -= ready_cap;
+                if (ready_offset < 0) ready_offset = 0;
+            }
+        } else if (ch == KEY_NPAGE) {
+            if (focused_pane == 0) {
+                active_offset += active_cap;
+                if (active_offset > active_count - active_cap) {
+                    active_offset = (active_count > active_cap) ? (active_count - active_cap) : 0;
+                }
+            } else {
+                ready_offset += ready_cap;
+                if (ready_offset > ready_count - ready_cap) {
+                    ready_offset = (ready_count > ready_cap) ? (ready_count - ready_cap) : 0;
+                }
+            }
+        }
+    }
+}
+
+int main(int argc, char **argv) {
+    if (geteuid() != 0) {
+        fprintf(stderr, "Error: hotplug must be run as root.\n");
+        return 1;
+    }
+
+    signal(SIGINT, handle_sigint);
+    signal(SIGTERM, handle_sigint);
+
+    parse_kernel_cmdline();
+    for (int i = 1; i < argc; i++) {
+        int consumed = 0;
+        parse_single_token(argv[i], (i + 1 < argc) ? argv[i + 1] : NULL, &consumed);
+        i += consumed;
+    }
+
+    time_t t = time(NULL);
+    struct tm tm_info;
+    localtime_r(&t, &tm_info);
+    char ts[32];
+    strftime(ts, sizeof(ts), "%Y%m%d_%H%M%S", &tm_info);
+
+    if (access("/boot", W_OK) == 0) {
+        snprintf(log_dir, sizeof(log_dir), "/boot/nwipe_batch_%s", ts);
+    } else {
+        snprintf(log_dir, sizeof(log_dir), "/tmp/nwipe_batch_%s", ts);
+    }
+    mkdir(log_dir, 0755);
+
+    detect_protected_disks();
+    int nl_sock = open_udev_netlink();
+
+    initscr();
+    raw();
+    noecho();
+    keypad(stdscr, TRUE);
+    curs_set(0);
+    init_colors_nwipe();
+
+    step0_startup_countdown();
+    if (keep_running) {
+        step1_drive_selection();
+    }
+    if (keep_running) {
+        step2_monitor_dashboard(nl_sock);
+    }
+
+    int rows, cols;
+    getmaxyx(stdscr, rows, cols);
+    (void)rows;
+    draw_chrome("Stopping active nwipe processes...", "Please wait...");
+    draw_box_panel(2, 1, 5, cols - 2, "Shutting Down", false, false, false);
+    attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+    mvprintw(4, 4, "Terminating any active wipes and cleaning up...");
+    attroff(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+    refresh();
+
+    terminate_all_wipes();
+
+    endwin();
+    if (nl_sock >= 0) close(nl_sock);
+    printf("Exited cleanly. All running wipes terminated. Logs preserved at: %s\n", log_dir);
+    return 0;
+}
