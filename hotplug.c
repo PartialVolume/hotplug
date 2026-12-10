@@ -27,7 +27,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define APP_TITLE "ShredOS Parallel Nwipe Manager 1.0"
+#define APP_TITLE "ShredOS Parallel Nwipe Manager V1.0"
 #define MAX_DRIVES 128
 #define MAX_CMDLINE 4096
 #define POLL_INTERVAL_SEC 1
@@ -645,16 +645,42 @@ static void draw_box_panel(int top, int left, int height, int width,
 }
 
 static void draw_chrome(const char *footer_line1, const char *footer_line2) {
+    static char cached_date[16] = "";
+    static time_t last_date_update = 0;
+
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+
+    /* Update DDMMMYYYY date every 60 seconds */
+    if (cached_date[0] == '\0' || (now - last_date_update) >= 60) {
+        strftime(cached_date, sizeof(cached_date), "%d%b%Y", &tm_now);
+        last_date_update = now;
+    }
+
+    /* Format 24-hour hh:mm:ss time every redraw (1-second cadence) */
+    char time_str[16];
+    strftime(time_str, sizeof(time_str), "%H:%M:%S", &tm_now);
+
     int rows, cols;
     getmaxyx(stdscr, rows, cols);
     bkgd(COLOR_PAIR(CP_DEFAULT));
     erase();
 
-    /* Single centered title bar at top + two-line hotkey help bar at bottom */
+    /* Top bar: left-justified date, centered title, right-justified 24h time */
     attron(COLOR_PAIR(CP_HEADER) | A_BOLD);
     mvhline(0, 0, ' ', cols);
     print_centered(0, 0, cols, APP_TITLE);
 
+    int title_len = (int)strlen(APP_TITLE);
+    int date_len = (int)strlen(cached_date);
+    int time_len = (int)strlen(time_str);
+    if (cols >= date_len + title_len + time_len + 4) {
+        mvprintw(0, 1, "%s", cached_date);
+        mvprintw(0, cols - time_len - 1, "%s", time_str);
+    }
+
+    /* Two-line hotkey help bar at bottom */
     mvhline(rows - 2, 0, ' ', cols);
     if (footer_line1 && footer_line1[0] != '\0') {
         print_centered(rows - 2, 0, cols, footer_line1);
@@ -716,6 +742,7 @@ static void run_option_menu(const char *title, char *target_buf, size_t buf_sz,
         }
     }
 
+    timeout(1000);
     while (keep_running) {
         int rows, cols;
         getmaxyx(stdscr, rows, cols);
@@ -751,7 +778,8 @@ static void run_option_menu(const char *title, char *target_buf, size_t buf_sz,
         refresh();
 
         int ch = getch();
-        if (is_exit_key(ch)) return;
+        if (ch == ERR || ch == KEY_RESIZE) continue;
+        if (is_exit_key(ch)) break;
 
         if (ch == KEY_UP || ch == 'k') {
             cursor = (cursor - 1 + total_items) % total_items;
@@ -762,13 +790,14 @@ static void run_option_menu(const char *title, char *target_buf, size_t buf_sz,
             if (num < total_items) {
                 cursor = num;
                 snprintf(target_buf, buf_sz, "%s", (cursor == 0) ? "" : opts[cursor - 1].value);
-                return;
+                break;
             }
         } else if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
             snprintf(target_buf, buf_sz, "%s", (cursor == 0) ? "" : opts[cursor - 1].value);
-            return;
+            break;
         }
     }
+    timeout(-1);
 }
 
 static void step0_startup_countdown(void) {
@@ -902,6 +931,7 @@ static void step1_drive_selection(void) {
     int scroll_offset = 0;
     char status_msg[128] = "";
 
+    timeout(1000);
     while (keep_running) {
         int rows, cols;
         getmaxyx(stdscr, rows, cols);
@@ -982,10 +1012,10 @@ static void step1_drive_selection(void) {
         refresh();
 
         int ch = getch();
-        if (ch == KEY_RESIZE) {
+        if (ch == ERR || ch == KEY_RESIZE) {
             continue;
         }
-        if (is_exit_key(ch)) return;
+        if (is_exit_key(ch)) break;
 
         status_msg[0] = '\0';
         if (ch == KEY_UP || ch == 'k') {
@@ -1029,9 +1059,10 @@ static void step1_drive_selection(void) {
                     start_wipe_drive(avail_names[i]);
                 }
             }
-            return;
+            break;
         }
     }
+    timeout(-1);
 }
 
 /* ============================================================================
