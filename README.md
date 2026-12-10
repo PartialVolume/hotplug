@@ -1,9 +1,11 @@
 # hotplug
-Bash wrapper for running parallel, independent nwipe instances across multiple drives with live SIGUSR1 progress tracking, automatic udev hot-plug drive wiping, OS/ShredOS boot disk protection, and kernel nwipe_options support.
+This project originally started as a bash wrapper for running parallel, independent nwipe instances across multiple drives with live SIGUSR1 progress tracking, automatic udev hot-plug drive wiping, OS/ShredOS boot disk protection, and kernel nwipe_options support. However it then morphed into a C program using ncurses to provide it with the same style as nwipe.
 
 
+### Video showing the ShredOS Nwipe Manager being armed for immediate wiping.
+Video shows no drives initially being selected, system armed with shift S, a drive being plugged into a hotplug bay, and after a minute or so the same drive being removed after the wipe started but before it has finished. This generates retries and then an error, where upon the drive drops into the 'Ready for Removal' box.
 
-https://github.com/user-attachments/assets/1f81e5bd-8260-4088-a7ff-b4bd197a61f2
+[ShredOS Parallel Nwipe Manager - Insert drive and removed before completion to test error recovery.webm](https://github.com/user-attachments/assets/c3215099-15b5-448b-a77e-f7c15813cda5)
 
+<img width="737" height="379" alt="Screenshot_20261210_221129" src="https://github.com/user-attachments/assets/b6d61968-5e7c-43bf-a995-f6cb47499d9b" />
 
-<img width="643" height="270" alt="Screenshot_20261204_232905" src="https://github.com/user-attachments/assets/438cf1d8-7150-41f4-a26e-6d46ad087895" />
