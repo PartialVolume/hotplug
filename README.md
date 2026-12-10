@@ -9,3 +9,8 @@ Video shows no drives initially being selected, system armed with shift S, a dri
 
 <img width="737" height="379" alt="Screenshot_20261210_221129" src="https://github.com/user-attachments/assets/b6d61968-5e7c-43bf-a995-f6cb47499d9b" />
 
+### Compilation
+gcc -O2 -Wall -Wextra -Werror -o hotplug hotplug.c -lncurses
+
+### Status
+Beta release for testing - Use with Caution. It is designed to autonuke inserted drives. Backup any data you don't want to lose.
