@@ -12,5 +12,7 @@ Video shows no drives initially being selected, system armed with shift S, a dri
 ### Compilation
 gcc -O2 -Wall -Wextra -Werror -o hotplug hotplug.c -lncurses
 
+and run with sudo ./hotplug
+
 ### Status
 Beta release for testing - Use with Caution. It is designed to autonuke inserted drives. Backup any data you don't want to lose.
