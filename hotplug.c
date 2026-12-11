@@ -11,6 +11,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/netlink.h>
 #include <mntent.h>
 #include <ncurses.h>
@@ -51,6 +52,7 @@ typedef enum {
 
 typedef struct {
     char dev_path[64];      /* e.g. /dev/sda */
+    char by_path[256];      /* e.g. pci-0000:00:17.0-ata-1 */
     char dev_name[32];      /* e.g. sda */
     char info[128];         /* Size, Model */
     char progress[256];     /* Latest parsed nwipe progress line */
@@ -71,6 +73,7 @@ static char opt_prng[64]     = "";
 static char opt_verify[64]   = "";
 static char opt_blanking[16] = ""; /* "yes", "no", or "" */
 static bool opt_force        = false;
+static bool show_by_path     = false;
 static char extra_args[16][64];
 static int extra_arg_count = 0;
 
@@ -388,6 +391,36 @@ static void get_drive_info(const char *dev_name, char *out, size_t out_sz) {
     }
 }
 
+static void get_by_path_for_dev(const char *dev_name, char *out, size_t out_sz) {
+    /* Fallback to /dev/<dev_name> if no by-path symlink exists */
+    snprintf(out, out_sz, "/dev/%s", dev_name);
+
+    DIR *d = opendir("/dev/disk/by-path");
+    if (!d) return;
+
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        /* Skip partition symlinks (e.g. -part1) */
+        if (strstr(de->d_name, "-part") != NULL) continue;
+
+        char link_path[320];
+        char resolved[PATH_MAX];
+        snprintf(link_path, sizeof(link_path), "/dev/disk/by-path/%s", de->d_name);
+
+        if (realpath(link_path, resolved) != NULL) {
+            const char *base = strrchr(resolved, '/');
+            base = base ? base + 1 : resolved;
+            if (strcmp(base, dev_name) == 0) {
+                /* Store only the symlink filename (without /dev/disk/by-path/) */
+                snprintf(out, out_sz, "%s", de->d_name);
+                break;
+            }
+        }
+    }
+    closedir(d);
+}
+
 /* ============================================================================
  * Process Launching & Progress Parsing
  * ============================================================================ */
@@ -441,6 +474,7 @@ static void start_wipe_drive(const char *dev_name) {
 
     snprintf(slot->dev_path, sizeof(slot->dev_path), "%s", dev_path);
     snprintf(slot->dev_name, sizeof(slot->dev_name), "%s", dev_name);
+    get_by_path_for_dev(dev_name, slot->by_path, sizeof(slot->by_path));
     get_drive_info(dev_name, slot->info, sizeof(slot->info));
     snprintf(slot->log_path, sizeof(slot->log_path), "%s/%s.log", log_dir, dev_name);
     strcpy(slot->progress, "Starting nwipe...");
@@ -885,6 +919,7 @@ static void step0_startup_countdown(void) {
 
 static void step1_drive_selection(void) {
     char avail_names[MAX_DRIVES][32];
+    char avail_by_path[MAX_DRIVES][256];
     char avail_info[MAX_DRIVES][128];
     bool is_mounted[MAX_DRIVES] = {false};
     bool selected[MAX_DRIVES] = {false};
@@ -900,6 +935,7 @@ static void step1_drive_selection(void) {
             if (is_protected_disk(de->d_name)) continue;
 
             snprintf(avail_names[count], sizeof(avail_names[count]), "%s", de->d_name);
+            get_by_path_for_dev(de->d_name, avail_by_path[count], sizeof(avail_by_path[count]));
             get_drive_info(de->d_name, avail_info[count], sizeof(avail_info[count]));
             is_mounted[count] = is_disk_mounted(de->d_name);
             count++;
@@ -910,11 +946,14 @@ static void step1_drive_selection(void) {
     for (int i = 0; i < count - 1; i++) {
         for (int j = i + 1; j < count; j++) {
             if (strcmp(avail_names[i], avail_names[j]) > 0) {
-                char tmp_n[32], tmp_i[128];
+                char tmp_n[32], tmp_bp[256], tmp_i[128];
                 bool tmp_m;
                 strcpy(tmp_n, avail_names[i]);
                 strcpy(avail_names[i], avail_names[j]);
                 strcpy(avail_names[j], tmp_n);
+                strcpy(tmp_bp, avail_by_path[i]);
+                strcpy(avail_by_path[i], avail_by_path[j]);
+                strcpy(avail_by_path[j], tmp_bp);
                 strcpy(tmp_i, avail_info[i]);
                 strcpy(avail_info[i], avail_info[j]);
                 strcpy(avail_info[j], tmp_i);
@@ -936,7 +975,7 @@ static void step1_drive_selection(void) {
         int rows, cols;
         getmaxyx(stdscr, rows, cols);
 
-        draw_chrome("S=Start   Space=Select   a=All   n=None",
+        draw_chrome("S=Start   Space=Select   a=All   n=None   p=Toggle Path",
                     "Up/Down/PgUp/PgDn=Scroll   Ctrl+C=Quit");
 
         int box_w = cols - 2;
@@ -960,8 +999,9 @@ static void step1_drive_selection(void) {
         bool more_top = (scroll_offset > 0);
         bool more_bottom = (scroll_offset + visible_rows < count);
 
-        char box_title[64];
-        snprintf(box_title, sizeof(box_title), "Disks Available for Wiping (%d)", count);
+        char box_title[80];
+        snprintf(box_title, sizeof(box_title), "Disks Available for Wiping (%d) [%s]",
+                 count, show_by_path ? "by-path" : "dev");
         draw_box_panel(list_top, 1, list_h, box_w, box_title, false, more_top, more_bottom);
 
         attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
@@ -972,29 +1012,53 @@ static void step1_drive_selection(void) {
         }
         attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
 
+        /* Calculate dynamic path column width */
+        int path_col_w = 15;
+        if (show_by_path) {
+            for (int i = 0; i < count; i++) {
+                int len = (int)strlen(avail_by_path[i]);
+                if (len > path_col_w) path_col_w = len;
+            }
+            int max_allowed = box_w - 30;
+            if (max_allowed < 20) max_allowed = 20;
+            if (path_col_w > max_allowed) path_col_w = max_allowed;
+        }
+        int info_col_w = box_w - (path_col_w + 13);
+        if (info_col_w < 8) info_col_w = 8;
+
         for (int r = 0; r < visible_rows && (scroll_offset + r) < count; r++) {
             int i = scroll_offset + r;
             int y = list_top + 3 + r;
             bool locked = (is_mounted[i] && !opt_force);
             const char *mount_tag = is_mounted[i] ? " [MOUNTED]" : "";
 
+            char disp_dev[256];
+            if (show_by_path) {
+                snprintf(disp_dev, sizeof(disp_dev), "%s", avail_by_path[i]);
+            } else {
+                snprintf(disp_dev, sizeof(disp_dev), "/dev/%s", avail_names[i]);
+            }
+
             if (i == cursor) {
                 attron(COLOR_PAIR(CP_HIGHLIGHT) | A_BOLD);
                 mvhline(y, 3, ' ', box_w - 6);
-                mvprintw(y, 4, ">[%c] /dev/%-10s  %.*s%s",
+                mvprintw(y, 4, ">[%c] %-*.*s  %.*s%s",
                          locked ? '-' : (selected[i] ? 'X' : ' '),
-                         avail_names[i], box_w - 34, avail_info[i], mount_tag);
+                         path_col_w, path_col_w, disp_dev,
+                         info_col_w, avail_info[i], mount_tag);
                 attroff(COLOR_PAIR(CP_HIGHLIGHT) | A_BOLD);
             } else if (locked) {
                 attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
-                mvprintw(y, 4, " [-] /dev/%-10s  %.*s%s",
-                         avail_names[i], box_w - 34, avail_info[i], mount_tag);
+                mvprintw(y, 4, " [-] %-*.*s  %.*s%s",
+                         path_col_w, path_col_w, disp_dev,
+                         info_col_w, avail_info[i], mount_tag);
                 attroff(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
             } else {
                 attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
-                mvprintw(y, 4, " [%c] /dev/%-10s  %.*s%s",
+                mvprintw(y, 4, " [%c] %-*.*s  %.*s%s",
                          selected[i] ? 'X' : ' ',
-                         avail_names[i], box_w - 34, avail_info[i], mount_tag);
+                         path_col_w, path_col_w, disp_dev,
+                         info_col_w, avail_info[i], mount_tag);
                 attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
             }
         }
@@ -1028,6 +1092,8 @@ static void step1_drive_selection(void) {
         } else if (ch == KEY_NPAGE) {
             cursor += visible_rows;
             if (cursor >= count) cursor = count - 1;
+        } else if (ch == 'p' || ch == 'P') {
+            show_by_path = !show_by_path;
         } else if (ch == ' ') {
             if (is_mounted[cursor] && !opt_force) {
                 snprintf(status_msg, sizeof(status_msg),
@@ -1205,7 +1271,7 @@ static void step2_monitor_dashboard(int nl_sock) {
         int rows, cols;
         getmaxyx(stdscr, rows, cols);
 
-        draw_chrome("Up/Down/PgUp/PgDn=Scroll   Tab=Switch Box   Hot-Plug: ACTIVE",
+        draw_chrome("Up/Down/PgUp/PgDn=Scroll   Tab=Switch Box   p=Toggle Path   Hot-Plug: ACTIVE",
                     "WARNING: Inserting a drive into a bay IMMEDIATELY wipes it!   Ctrl+C=Quit");
 
         /* Upper Options box is fixed at rows 1..5 (height 5) */
@@ -1276,12 +1342,18 @@ static void step2_monitor_dashboard(int nl_sock) {
                     int idx = active_idx[active_offset + k];
                     const char *badge = (drives[idx].state == STATE_WIPING) ? "WIPING" :
                                         (drives[idx].state == STATE_INIT_PRNG) ? "INITIALISING PRNG" : "STARTING";
+                    const char *disp_path = show_by_path ? drives[idx].by_path : drives[idx].dev_path;
+                    int path_w = show_by_path ? (int)strlen(disp_path) : 12;
+                    if (path_w > box_w - 34) path_w = box_w - 34;
+                    int rem_info = box_w - (26 + path_w);
+                    if (rem_info < 6) rem_info = 6;
+
                     attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
                     mvprintw(y, 3, "[%s]", badge);
                     attroff(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
 
                     attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
-                    mvprintw(y, 23, "%-12s (%.*s)", drives[idx].dev_path, box_w - 38, drives[idx].info);
+                    mvprintw(y, 23, "%-*.*s (%.*s)", path_w, path_w, disp_path, rem_info, drives[idx].info);
                     attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
                     y++;
 
@@ -1324,23 +1396,31 @@ static void step2_monitor_dashboard(int nl_sock) {
                 int ry = ready_top + 1;
                 for (int k = 0; k < ready_cap && (ready_offset + k) < ready_count; k++) {
                     int idx = ready_idx[ready_offset + k];
+                    const char *disp_path = show_by_path ? drives[idx].by_path : drives[idx].dev_path;
+                    int path_w = show_by_path ? (int)strlen(disp_path) : 12;
+                    if (path_w > box_w - 36) path_w = box_w - 36;
+
                     if (drives[idx].state == STATE_COMPLETED) {
                         attron(COLOR_PAIR(CP_DONE) | A_BOLD);
                         mvprintw(ry, 3, " DONE ");
                         attroff(COLOR_PAIR(CP_DONE) | A_BOLD);
 
+                        int rem_info = box_w - (26 + path_w);
+                        if (rem_info < 6) rem_info = 6;
                         attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
-                        mvprintw(ry, 11, "%-12s (%.*s) - COMPLETED",
-                                 drives[idx].dev_path, box_w - 38, drives[idx].info);
+                        mvprintw(ry, 11, "%-*.*s (%.*s) - COMPLETED",
+                                 path_w, path_w, disp_path, rem_info, drives[idx].info);
                         attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
                     } else {
                         attron(COLOR_PAIR(CP_ERROR) | A_BOLD);
                         mvprintw(ry, 3, " ERROR ");
                         attroff(COLOR_PAIR(CP_ERROR) | A_BOLD);
 
+                        int rem_info = box_w - (34 + path_w);
+                        if (rem_info < 6) rem_info = 6;
                         attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
-                        mvprintw(ry, 11, "%-12s (%.*s) - FAILED (Exit: %d)",
-                                 drives[idx].dev_path, box_w - 46, drives[idx].info,
+                        mvprintw(ry, 11, "%-*.*s (%.*s) - FAILED (Exit: %d)",
+                                 path_w, path_w, disp_path, rem_info, drives[idx].info,
                                  drives[idx].exit_code);
                         attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
                     }
@@ -1359,7 +1439,9 @@ static void step2_monitor_dashboard(int nl_sock) {
             break;
         }
 
-        if (ch == '\t' || ch == KEY_BTAB) {
+        if (ch == 'p' || ch == 'P') {
+            show_by_path = !show_by_path;
+        } else if (ch == '\t' || ch == KEY_BTAB) {
             focused_pane = 1 - focused_pane;
         } else if (ch == '1') {
             focused_pane = 0;
