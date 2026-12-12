@@ -1012,6 +1012,7 @@ static void step0_startup_countdown(void) {
     }
 }
 
+#if 0
 static void step1_drive_selection(void) {
     char avail_names[MAX_DRIVES][32];
     char avail_by_path[MAX_DRIVES][256];
@@ -1172,6 +1173,253 @@ static void step1_drive_selection(void) {
                     attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
                     mvprintw(y, 4, " [%c] %-*.*s %.*s%s",
                              selected[i] ? 'X' : ' ',
+                             path_col_w, path_col_w, disp_dev,
+                             info_col_w, avail_info[i], mount_tag);
+                    attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+                }
+            }
+        }
+
+        /* Dynamic width-aware red warning/status bar */
+        int warn_avail = box_w - 8; /* printable characters inside " %s " at x=3 */
+        if (warn_avail < 1) warn_avail = 1;
+
+        const char *banner_text;
+        if (status_msg[0] != '\0') {
+            banner_text = status_msg;
+        } else if (warn_avail >= 84) {
+            banner_text = "WARNING: Pressing S enables hot-plug auto-wipe (inserted drives wipe immediately).";
+        } else if (warn_avail >= 70) {
+            banner_text = "WARNING: 'S' arms hot-plug auto-wipe (inserted drives wipe immediately).";
+        } else {
+            banner_text = "WARNING: 'S' arms hot-plug auto-wipe for newly inserted drives!";
+        }
+
+        attron(COLOR_PAIR(CP_ERROR) | A_BOLD);
+        mvprintw(list_top + list_h - 2, 3, " %.*s ", warn_avail, banner_text);
+        attroff(COLOR_PAIR(CP_ERROR) | A_BOLD);
+
+        refresh();
+
+        int ch = getch();
+        if (ch == ERR || ch == KEY_RESIZE) {
+            continue;
+        }
+        if (is_exit_key(ch)) break;
+
+        status_msg[0] = '\0';
+        if (ch == KEY_UP || ch == 'k') {
+            cursor = (cursor - 1 + count) % count;
+        } else if (ch == KEY_DOWN || ch == 'j') {
+            cursor = (cursor + 1) % count;
+        } else if (ch == KEY_PPAGE) {
+            cursor -= visible_items;
+            if (cursor < 0) cursor = 0;
+        } else if (ch == KEY_NPAGE) {
+            cursor += visible_items;
+            if (cursor >= count) cursor = count - 1;
+        } else if (ch == 'p' || ch == 'P') {
+            show_by_path = !show_by_path;
+        } else if (ch == ' ') {
+            if (is_mounted[cursor] && !opt_force) {
+                snprintf(status_msg, sizeof(status_msg),
+                         "/dev/%s is mounted and cannot be selected without --force.", avail_names[cursor]);
+            } else {
+                selected[cursor] = !selected[cursor];
+            }
+        } else if (ch == 'a' || ch == 'A') {
+            int skipped = 0;
+            for (int i = 0; i < count; i++) {
+                if (is_mounted[i] && !opt_force) {
+                    skipped++;
+                } else {
+                    selected[i] = true;
+                }
+            }
+            if (skipped > 0) {
+                snprintf(status_msg, sizeof(status_msg),
+                         "Selected unmounted drives (%d mounted drive(s) skipped; use --force).", skipped);
+            }
+        } else if (ch == 'n' || ch == 'N') {
+            for (int i = 0; i < count; i++) selected[i] = false;
+        } else if (ch == 's') {
+            snprintf(status_msg, sizeof(status_msg),
+                     "Press Shift+S (capital S) to start wiping.");
+        } else if (ch == 'S') {
+            for (int i = 0; i < count; i++) {
+                if (selected[i] && (!is_mounted[i] || opt_force)) {
+                    start_wipe_drive(avail_names[i]);
+                }
+            }
+            break;
+        }
+    }
+    timeout(-1);
+}
+#endif
+
+static void step1_drive_selection(void) {
+    char avail_names[MAX_DRIVES][32];
+    char avail_by_path[MAX_DRIVES][256];
+    char avail_info[MAX_DRIVES][256];
+    bool is_mounted[MAX_DRIVES] = {false};
+    bool selected[MAX_DRIVES] = {false};
+    int count = 0;
+
+    DIR *d = opendir("/sys/block");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL && count < MAX_DRIVES) {
+            if (de->d_name[0] == '.') continue;
+            if (strlen(de->d_name) >= sizeof(avail_names[0])) continue;
+            if (!is_whole_disk_name(de->d_name)) continue;
+            if (is_protected_disk(de->d_name)) continue;
+
+            snprintf(avail_names[count], sizeof(avail_names[count]), "%s", de->d_name);
+            get_by_path_for_dev(de->d_name, avail_by_path[count], sizeof(avail_by_path[count]));
+            get_drive_info(de->d_name, avail_info[count], sizeof(avail_info[count]));
+            is_mounted[count] = is_disk_mounted(de->d_name);
+            count++;
+        }
+        closedir(d);
+    }
+
+    for (int i = 0; i < count - 1; i++) {
+        for (int j = i + 1; j < count; j++) {
+            if (strcmp(avail_names[i], avail_names[j]) > 0) {
+                char tmp_n[32], tmp_bp[256], tmp_i[256];
+                bool tmp_m;
+                strcpy(tmp_n, avail_names[i]);
+                strcpy(avail_names[i], avail_names[j]);
+                strcpy(avail_names[j], tmp_n);
+                strcpy(tmp_bp, avail_by_path[i]);
+                strcpy(avail_by_path[i], avail_by_path[j]);
+                strcpy(avail_by_path[j], tmp_bp);
+                strcpy(tmp_i, avail_info[i]);
+                strcpy(avail_info[i], avail_info[j]);
+                strcpy(avail_info[j], tmp_i);
+                tmp_m = is_mounted[i];
+                is_mounted[i] = is_mounted[j];
+                is_mounted[j] = tmp_m;
+            }
+        }
+    }
+
+    if (count == 0) return;
+
+    int cursor = 0;
+    int scroll_offset = 0;
+    char status_msg[128] = "";
+
+    timeout(1000);
+    while (keep_running) {
+        int rows, cols;
+        getmaxyx(stdscr, rows, cols);
+
+        draw_chrome("S=Start   Space=Select   a=All   n=None   p=Toggle Path",
+                    "Up/Down/PgUp/PgDn=Scroll   Ctrl+C=Quit");
+
+        int box_w = cols - 2;
+        draw_options_box(1, 1, box_w, false);
+
+        int list_top = 5;
+        int list_h = rows - list_top - 2;
+        if (list_h < 6) list_h = 6;
+
+        /* Each drive occupies 2 lines in by-path mode, 1 line in /dev/ mode */
+        int lines_per_item = show_by_path ? 2 : 1;
+        int inner_rows = list_h - 5;
+        if (inner_rows < lines_per_item) inner_rows = lines_per_item;
+        int visible_items = inner_rows / lines_per_item;
+        if (visible_items < 1) visible_items = 1;
+
+        if (cursor < scroll_offset) {
+            scroll_offset = cursor;
+        } else if (cursor >= scroll_offset + visible_items) {
+            scroll_offset = cursor - visible_items + 1;
+        }
+        if (scroll_offset < 0) scroll_offset = 0;
+
+        bool more_top = (scroll_offset > 0);
+        bool more_bottom = (scroll_offset + visible_items < count);
+
+        char box_title[80];
+        snprintf(box_title, sizeof(box_title), "Disks Available for Wiping (%d) [%s]",
+                 count, show_by_path ? "by-path" : "dev");
+        draw_box_panel(list_top, 1, list_h, box_w, box_title, false, more_top, more_bottom);
+
+        attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+        if (opt_force) {
+            mvprintw(list_top + 1, 3, "Select drives to wipe (--force active: mounted drives are unlocked):");
+        } else {
+            mvprintw(list_top + 1, 3, "Select drives to wipe (mounted drives are locked; use --force to unlock):");
+        }
+        attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+
+        /* Account for 7-char "[clear]" badge (instead of 3-char "[X]") */
+        int path_col_w = 13;
+        int info_col_w = box_w - (path_col_w + 14);
+        if (info_col_w < 8) info_col_w = 8;
+
+        for (int r = 0; r < visible_items && (scroll_offset + r) < count; r++) {
+            int i = scroll_offset + r;
+            int y = list_top + 3 + (r * lines_per_item);
+            bool locked = (is_mounted[i] && !opt_force);
+            const char *mount_tag = is_mounted[i] ? " [MOUNTED]" : "";
+            const char *badge = locked ? "[  -  ]" : (selected[i] ? "[clear]" : "[     ]");
+
+            if (show_by_path) {
+                /* Two-line drive entry: line 1 = badge + by-path + mount tag; line 2 = indented size/model/serial */
+                int full_line_w = box_w - 14;
+                if (full_line_w < 8) full_line_w = 8;
+                int indent_info_w = box_w - 17;
+                if (indent_info_w < 8) indent_info_w = 8;
+
+                if (i == cursor) {
+                    attron(COLOR_PAIR(CP_HIGHLIGHT) | A_BOLD);
+                    mvhline(y, 3, ' ', box_w - 6);
+                    mvprintw(y, 4, ">%s %.*s%s",
+                             badge,
+                             full_line_w, avail_by_path[i], mount_tag);
+                    mvhline(y + 1, 3, ' ', box_w - 6);
+                    mvprintw(y + 1, 13, "%.*s", indent_info_w, avail_info[i]);
+                    attroff(COLOR_PAIR(CP_HIGHLIGHT) | A_BOLD);
+                } else if (locked) {
+                    attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+                    mvprintw(y, 4, " %s %.*s%s", badge, full_line_w, avail_by_path[i], mount_tag);
+                    mvprintw(y + 1, 13, "%.*s", indent_info_w, avail_info[i]);
+                    attroff(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+                } else {
+                    attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+                    mvprintw(y, 4, " %s %.*s%s",
+                             badge,
+                             full_line_w, avail_by_path[i], mount_tag);
+                    mvprintw(y + 1, 13, "%.*s", indent_info_w, avail_info[i]);
+                    attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+                }
+            } else {
+                char disp_dev[64];
+                snprintf(disp_dev, sizeof(disp_dev), "/dev/%s", avail_names[i]);
+
+                if (i == cursor) {
+                    attron(COLOR_PAIR(CP_HIGHLIGHT) | A_BOLD);
+                    mvhline(y, 3, ' ', box_w - 6);
+                    mvprintw(y, 4, ">%s %-*.*s %.*s%s",
+                             badge,
+                             path_col_w, path_col_w, disp_dev,
+                             info_col_w, avail_info[i], mount_tag);
+                    attroff(COLOR_PAIR(CP_HIGHLIGHT) | A_BOLD);
+                } else if (locked) {
+                    attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+                    mvprintw(y, 4, " %s %-*.*s %.*s%s",
+                             badge,
+                             path_col_w, path_col_w, disp_dev,
+                             info_col_w, avail_info[i], mount_tag);
+                    attroff(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+                } else {
+                    attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
+                    mvprintw(y, 4, " %s %-*.*s %.*s%s",
+                             badge,
                              path_col_w, path_col_w, disp_dev,
                              info_col_w, avail_info[i], mount_tag);
                     attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
