@@ -5,7 +5,7 @@ This project originally started as a bash wrapper for running parallel, independ
 ### Video showing the ShredOS Nwipe Manager being armed for immediate wiping.
 Video shows no drives initially being selected, system armed with shift S, a drive being plugged into a hotplug bay, and after a minute or so the same drive being removed after the wipe started but before it has finished. This generates retries and then an error, where upon the drive drops into the 'Ready for Removal' box.
 
-[ShredOS Parallel Nwipe Manager - Insert drive and removed before completion to test error recovery.webm](https://github.com/user-attachments/assets/c3215099-15b5-448b-a77e-f7c15813cda5)
+[Screencast_20261212_000419.webm](https://github.com/user-attachments/assets/9dfdc552-1cd5-4ac0-b751-a4d3578133d9)
 
 <img width="737" height="379" alt="Screenshot_20261210_221129" src="https://github.com/user-attachments/assets/b6d61968-5e7c-43bf-a995-f6cb47499d9b" />
 
