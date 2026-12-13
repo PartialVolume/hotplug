@@ -27,6 +27,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <math.h>
 
 #define APP_TITLE "ShredOS Parallel Nwipe Manager V1.0"
 #define MAX_DRIVES 128
@@ -82,6 +85,10 @@ static DriveSlot drives[MAX_DRIVES];
 static char protected_disks[32][32];
 static int protected_count = 0;
 static volatile sig_atomic_t keep_running = 1;
+
+/* Forward declarations for HTTP status server */
+static int open_http_status_socket(uint16_t port);
+static void service_http_status(int listen_fd);
 
 /* ============================================================================
  * Signal Handling & Cleanup
@@ -1012,8 +1019,7 @@ static void step0_startup_countdown(void) {
     }
 }
 
-#if 0
-static void step1_drive_selection(void) {
+static void step1_drive_selection(int http_sock) {
     char avail_names[MAX_DRIVES][32];
     char avail_by_path[MAX_DRIVES][256];
     char avail_info[MAX_DRIVES][256];
@@ -1081,250 +1087,7 @@ static void step1_drive_selection(void) {
         int list_h = rows - list_top - 2;
         if (list_h < 6) list_h = 6;
 
-        /* Each drive occupies 2 lines in by-path mode, 1 line in /dev/ mode */
-        int lines_per_item = show_by_path ? 2 : 1;
-        int inner_rows = list_h - 5;
-        if (inner_rows < lines_per_item) inner_rows = lines_per_item;
-        int visible_items = inner_rows / lines_per_item;
-        if (visible_items < 1) visible_items = 1;
-
-        if (cursor < scroll_offset) {
-            scroll_offset = cursor;
-        } else if (cursor >= scroll_offset + visible_items) {
-            scroll_offset = cursor - visible_items + 1;
-        }
-        if (scroll_offset < 0) scroll_offset = 0;
-
-        bool more_top = (scroll_offset > 0);
-        bool more_bottom = (scroll_offset + visible_items < count);
-
-        char box_title[80];
-        snprintf(box_title, sizeof(box_title), "Disks Available for Wiping (%d) [%s]",
-                 count, show_by_path ? "by-path" : "dev");
-        draw_box_panel(list_top, 1, list_h, box_w, box_title, false, more_top, more_bottom);
-
-        attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
-        if (opt_force) {
-            mvprintw(list_top + 1, 3, "Select drives to wipe (--force active: mounted drives are unlocked):");
-        } else {
-            mvprintw(list_top + 1, 3, "Select drives to wipe (mounted drives are locked; use --force to unlock):");
-        }
-        attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
-
-        /* Tightened column padding for single-line /dev/ mode */
-        int path_col_w = 13;
-        int info_col_w = box_w - (path_col_w + 10);
-        if (info_col_w < 8) info_col_w = 8;
-
-        for (int r = 0; r < visible_items && (scroll_offset + r) < count; r++) {
-            int i = scroll_offset + r;
-            int y = list_top + 3 + (r * lines_per_item);
-            bool locked = (is_mounted[i] && !opt_force);
-            const char *mount_tag = is_mounted[i] ? " [MOUNTED]" : "";
-
-            if (show_by_path) {
-                /* Two-line drive entry: line 1 = checkbox + by-path + mount tag; line 2 = indented size/model/serial */
-                int full_line_w = box_w - 10;
-                if (full_line_w < 8) full_line_w = 8;
-                int indent_info_w = box_w - 13;
-                if (indent_info_w < 8) indent_info_w = 8;
-
-                if (i == cursor) {
-                    attron(COLOR_PAIR(CP_HIGHLIGHT) | A_BOLD);
-                    mvhline(y, 3, ' ', box_w - 6);
-                    mvprintw(y, 4, ">[%c] %.*s%s",
-                             locked ? '-' : (selected[i] ? 'X' : ' '),
-                             full_line_w, avail_by_path[i], mount_tag);
-                    mvhline(y + 1, 3, ' ', box_w - 6);
-                    mvprintw(y + 1, 9, "%.*s", indent_info_w, avail_info[i]);
-                    attroff(COLOR_PAIR(CP_HIGHLIGHT) | A_BOLD);
-                } else if (locked) {
-                    attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
-                    mvprintw(y, 4, " [-] %.*s%s", full_line_w, avail_by_path[i], mount_tag);
-                    mvprintw(y + 1, 9, "%.*s", indent_info_w, avail_info[i]);
-                    attroff(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
-                } else {
-                    attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
-                    mvprintw(y, 4, " [%c] %.*s%s",
-                             selected[i] ? 'X' : ' ',
-                             full_line_w, avail_by_path[i], mount_tag);
-                    mvprintw(y + 1, 9, "%.*s", indent_info_w, avail_info[i]);
-                    attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
-                }
-            } else {
-                char disp_dev[64];
-                snprintf(disp_dev, sizeof(disp_dev), "/dev/%s", avail_names[i]);
-
-                if (i == cursor) {
-                    attron(COLOR_PAIR(CP_HIGHLIGHT) | A_BOLD);
-                    mvhline(y, 3, ' ', box_w - 6);
-                    mvprintw(y, 4, ">[%c] %-*.*s %.*s%s",
-                             locked ? '-' : (selected[i] ? 'X' : ' '),
-                             path_col_w, path_col_w, disp_dev,
-                             info_col_w, avail_info[i], mount_tag);
-                    attroff(COLOR_PAIR(CP_HIGHLIGHT) | A_BOLD);
-                } else if (locked) {
-                    attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
-                    mvprintw(y, 4, " [-] %-*.*s %.*s%s",
-                             path_col_w, path_col_w, disp_dev,
-                             info_col_w, avail_info[i], mount_tag);
-                    attroff(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
-                } else {
-                    attron(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
-                    mvprintw(y, 4, " [%c] %-*.*s %.*s%s",
-                             selected[i] ? 'X' : ' ',
-                             path_col_w, path_col_w, disp_dev,
-                             info_col_w, avail_info[i], mount_tag);
-                    attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
-                }
-            }
-        }
-
-        /* Dynamic width-aware red warning/status bar */
-        int warn_avail = box_w - 8; /* printable characters inside " %s " at x=3 */
-        if (warn_avail < 1) warn_avail = 1;
-
-        const char *banner_text;
-        if (status_msg[0] != '\0') {
-            banner_text = status_msg;
-        } else if (warn_avail >= 84) {
-            banner_text = "WARNING: Pressing S enables hot-plug auto-wipe (inserted drives wipe immediately).";
-        } else if (warn_avail >= 70) {
-            banner_text = "WARNING: 'S' arms hot-plug auto-wipe (inserted drives wipe immediately).";
-        } else {
-            banner_text = "WARNING: 'S' arms hot-plug auto-wipe for newly inserted drives!";
-        }
-
-        attron(COLOR_PAIR(CP_ERROR) | A_BOLD);
-        mvprintw(list_top + list_h - 2, 3, " %.*s ", warn_avail, banner_text);
-        attroff(COLOR_PAIR(CP_ERROR) | A_BOLD);
-
-        refresh();
-
-        int ch = getch();
-        if (ch == ERR || ch == KEY_RESIZE) {
-            continue;
-        }
-        if (is_exit_key(ch)) break;
-
-        status_msg[0] = '\0';
-        if (ch == KEY_UP || ch == 'k') {
-            cursor = (cursor - 1 + count) % count;
-        } else if (ch == KEY_DOWN || ch == 'j') {
-            cursor = (cursor + 1) % count;
-        } else if (ch == KEY_PPAGE) {
-            cursor -= visible_items;
-            if (cursor < 0) cursor = 0;
-        } else if (ch == KEY_NPAGE) {
-            cursor += visible_items;
-            if (cursor >= count) cursor = count - 1;
-        } else if (ch == 'p' || ch == 'P') {
-            show_by_path = !show_by_path;
-        } else if (ch == ' ') {
-            if (is_mounted[cursor] && !opt_force) {
-                snprintf(status_msg, sizeof(status_msg),
-                         "/dev/%s is mounted and cannot be selected without --force.", avail_names[cursor]);
-            } else {
-                selected[cursor] = !selected[cursor];
-            }
-        } else if (ch == 'a' || ch == 'A') {
-            int skipped = 0;
-            for (int i = 0; i < count; i++) {
-                if (is_mounted[i] && !opt_force) {
-                    skipped++;
-                } else {
-                    selected[i] = true;
-                }
-            }
-            if (skipped > 0) {
-                snprintf(status_msg, sizeof(status_msg),
-                         "Selected unmounted drives (%d mounted drive(s) skipped; use --force).", skipped);
-            }
-        } else if (ch == 'n' || ch == 'N') {
-            for (int i = 0; i < count; i++) selected[i] = false;
-        } else if (ch == 's') {
-            snprintf(status_msg, sizeof(status_msg),
-                     "Press Shift+S (capital S) to start wiping.");
-        } else if (ch == 'S') {
-            for (int i = 0; i < count; i++) {
-                if (selected[i] && (!is_mounted[i] || opt_force)) {
-                    start_wipe_drive(avail_names[i]);
-                }
-            }
-            break;
-        }
-    }
-    timeout(-1);
-}
-#endif
-
-static void step1_drive_selection(void) {
-    char avail_names[MAX_DRIVES][32];
-    char avail_by_path[MAX_DRIVES][256];
-    char avail_info[MAX_DRIVES][256];
-    bool is_mounted[MAX_DRIVES] = {false};
-    bool selected[MAX_DRIVES] = {false};
-    int count = 0;
-
-    DIR *d = opendir("/sys/block");
-    if (d) {
-        struct dirent *de;
-        while ((de = readdir(d)) != NULL && count < MAX_DRIVES) {
-            if (de->d_name[0] == '.') continue;
-            if (strlen(de->d_name) >= sizeof(avail_names[0])) continue;
-            if (!is_whole_disk_name(de->d_name)) continue;
-            if (is_protected_disk(de->d_name)) continue;
-
-            snprintf(avail_names[count], sizeof(avail_names[count]), "%s", de->d_name);
-            get_by_path_for_dev(de->d_name, avail_by_path[count], sizeof(avail_by_path[count]));
-            get_drive_info(de->d_name, avail_info[count], sizeof(avail_info[count]));
-            is_mounted[count] = is_disk_mounted(de->d_name);
-            count++;
-        }
-        closedir(d);
-    }
-
-    for (int i = 0; i < count - 1; i++) {
-        for (int j = i + 1; j < count; j++) {
-            if (strcmp(avail_names[i], avail_names[j]) > 0) {
-                char tmp_n[32], tmp_bp[256], tmp_i[256];
-                bool tmp_m;
-                strcpy(tmp_n, avail_names[i]);
-                strcpy(avail_names[i], avail_names[j]);
-                strcpy(avail_names[j], tmp_n);
-                strcpy(tmp_bp, avail_by_path[i]);
-                strcpy(avail_by_path[i], avail_by_path[j]);
-                strcpy(avail_by_path[j], tmp_bp);
-                strcpy(tmp_i, avail_info[i]);
-                strcpy(avail_info[i], avail_info[j]);
-                strcpy(avail_info[j], tmp_i);
-                tmp_m = is_mounted[i];
-                is_mounted[i] = is_mounted[j];
-                is_mounted[j] = tmp_m;
-            }
-        }
-    }
-
-    if (count == 0) return;
-
-    int cursor = 0;
-    int scroll_offset = 0;
-    char status_msg[128] = "";
-
-    timeout(1000);
-    while (keep_running) {
-        int rows, cols;
-        getmaxyx(stdscr, rows, cols);
-
-        draw_chrome("S=Start   Space=Select   a=All   n=None   p=Toggle Path",
-                    "Up/Down/PgUp/PgDn=Scroll   Ctrl+C=Quit");
-
-        int box_w = cols - 2;
-        draw_options_box(1, 1, box_w, false);
-
-        int list_top = 5;
-        int list_h = rows - list_top - 2;
-        if (list_h < 6) list_h = 6;
+        service_http_status(http_sock);
 
         /* Each drive occupies 2 lines in by-path mode, 1 line in /dev/ mode */
         int lines_per_item = show_by_path ? 2 : 1;
@@ -1573,7 +1336,7 @@ static void process_netlink_events(int nl_sock) {
 /* ============================================================================
  * Step 2: Live Monitoring & Hot-Plug Dashboard Loop (Scrollable Panes)
  * ============================================================================ */
-static void step2_monitor_dashboard(int nl_sock) {
+static void step2_monitor_dashboard(int nl_sock, int http_sock) {
     time_t last_poll = 0;
     int active_offset = 0;
     int ready_offset = 0;
@@ -1581,6 +1344,8 @@ static void step2_monitor_dashboard(int nl_sock) {
 
     while (keep_running) {
         process_netlink_events(nl_sock);
+
+        service_http_status(http_sock);
 
         time_t now = time(NULL);
         if (now - last_poll >= POLL_INTERVAL_SEC) {
@@ -1874,6 +1639,302 @@ static void step2_monitor_dashboard(int nl_sock) {
     }
 }
 
+/* ============================================================================
+ * http/json request handling
+ * ============================================================================ */
+
+#define HTTP_STATUS_PORT 8080
+
+static void read_sysfs_trimmed(const char *path, char *out, size_t out_sz) {
+    out[0] = '\0';
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    if (fgets(out, (int)out_sz, fp)) {
+        size_t len = strlen(out);
+        while (len > 0 && isspace((unsigned char)out[len - 1])) {
+            out[--len] = '\0';
+        }
+        char *p = out;
+        while (*p && isspace((unsigned char)*p)) {
+            p++;
+        }
+        if (p != out) {
+            memmove(out, p, strlen(p) + 1);
+        }
+    }
+    fclose(fp);
+}
+
+static void get_host_identity(char *host_buf, size_t host_sz,
+                              char *uuid_buf, size_t uuid_sz,
+                              char *serial_buf, size_t serial_sz) {
+    if (gethostname(host_buf, host_sz) != 0 || host_buf[0] == '\0') {
+        snprintf(host_buf, host_sz, "shredos-node");
+    }
+    host_buf[host_sz - 1] = '\0';
+
+    read_sysfs_trimmed("/sys/class/dmi/id/product_uuid", uuid_buf, uuid_sz);
+    if (uuid_buf[0] == '\0') {
+        read_sysfs_trimmed("/etc/machine-id", uuid_buf, uuid_sz);
+    }
+    if (uuid_buf[0] == '\0') {
+        snprintf(uuid_buf, uuid_sz, "00000000-0000-0000-0000-000000000000");
+    }
+
+    read_sysfs_trimmed("/sys/class/dmi/id/product_serial", serial_buf, serial_sz);
+    if (serial_buf[0] == '\0') {
+        read_sysfs_trimmed("/sys/class/dmi/id/board_serial", serial_buf, serial_sz);
+    }
+    if (serial_buf[0] == '\0') {
+        snprintf(serial_buf, serial_sz, "UNKNOWN-SERIAL");
+    }
+}
+
+
+static void json_escape_str(FILE *out, const char *s) {
+    fputc('"', out);
+    for (; s && *s; s++) {
+        switch (*s) {
+            case '"':  fputs("\\\"", out); break;
+            case '\\': fputs("\\\\", out); break;
+            case '\n': fputs("\\n", out); break;
+            case '\r': fputs("\\r", out); break;
+            case '\t': fputs("\\t", out); break;
+            default:
+                if ((unsigned char)*s < 0x20) {
+                    fprintf(out, "\\u%04x", (unsigned char)*s);
+                } else {
+                    fputc(*s, out);
+                }
+                break;
+        }
+    }
+    fputc('"', out);
+}
+
+static int extract_progress_pct(const char *progress_str) {
+    if (!progress_str) return 0;
+    const char *pct = strchr(progress_str, '%');
+    if (!pct) return 0;
+
+    const char *start = pct;
+    while (start > progress_str && (isdigit((unsigned char)*(start - 1)) || *(start - 1) == '.')) {
+        start--;
+    }
+    if (start == pct) return 0;
+
+    double val = strtod(start, NULL);
+    if (val <= 0.0) return 0;
+    if (val < 1.0) return 1;
+    if (val >= 100.0) return 100;
+    return (int)(val + 0.5);
+}
+
+static char *build_status_json(size_t *out_len) {
+    char hostname[128];
+    char uuid[128];
+    char serial[128];
+    get_host_identity(hostname, sizeof(hostname),
+                      uuid, sizeof(uuid),
+                      serial, sizeof(serial));
+
+    int wiping_count = 0;
+    int ready_ok_count = 0;
+    int ready_fail_count = 0;
+    int pct_sum = 0;
+    int pct_samples = 0;
+
+    for (int i = 0; i < MAX_DRIVES; i++) {
+        if (drives[i].state == STATE_STARTING ||
+            drives[i].state == STATE_INIT_PRNG ||
+            drives[i].state == STATE_WIPING) {
+            wiping_count++;
+        pct_sum += extract_progress_pct(drives[i].progress);
+        pct_samples++;
+            } else if (drives[i].state == STATE_COMPLETED) {
+                ready_ok_count++;
+            } else if (drives[i].state == STATE_FAILED) {
+                ready_fail_count++;
+            }
+    }
+
+    const char *overall_state = "idle";
+    if (ready_ok_count > 0 || ready_fail_count > 0) {
+        overall_state = "swap";
+    } else if (wiping_count > 0) {
+        overall_state = "wiping";
+    }
+
+    int avg_pct = (pct_samples > 0) ? (pct_sum / pct_samples) : 0;
+
+    char *json_buf = NULL;
+    size_t json_sz = 0;
+    FILE *mem = open_memstream(&json_buf, &json_sz);
+    if (!mem) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
+
+    fputs("{\n", mem);
+    fputs("  \"service\": \"hotplug_nwipe_manager\",\n", mem);
+    fputs("  \"title\": \"ShredOS Parallel Nwipe Manager\",\n", mem);
+    fputs("  \"hostname\": ", mem); json_escape_str(mem, hostname); fputs(",\n", mem);
+    fputs("  \"uuid\": ", mem); json_escape_str(mem, uuid); fputs(",\n", mem);
+    fputs("  \"serial\": ", mem); json_escape_str(mem, serial); fputs(",\n", mem);
+    fprintf(mem, "  \"state\": \"%s\",\n", overall_state);
+    fprintf(mem, "  \"wipe_progress_pct\": %d,\n", avg_pct);
+    fprintf(mem, "  \"drives_wiping\": %d,\n", wiping_count);
+    fprintf(mem, "  \"drives_ready_ok\": %d,\n", ready_ok_count);
+    fprintf(mem, "  \"drives_ready_failed\": %d,\n", ready_fail_count);
+    fputs("  \"drives\": [\n", mem);
+
+    bool first_drive = true;
+    for (int i = 0; i < MAX_DRIVES; i++) {
+        if (drives[i].state == STATE_UNUSED) continue;
+
+        if (!first_drive) {
+            fputs(",\n", mem);
+        }
+        first_drive = false;
+
+        const char *bay_label = (show_by_path && drives[i].by_path[0] != '\0')
+        ? drives[i].by_path
+        : drives[i].dev_name;
+
+        char status_buf[320];
+        if (drives[i].state == STATE_COMPLETED) {
+            snprintf(status_buf, sizeof(status_buf), "Ready - Succeeded");
+        } else if (drives[i].state == STATE_FAILED) {
+            snprintf(status_buf, sizeof(status_buf), "Ready - Failed (exit %d)", drives[i].exit_code);
+        } else if (drives[i].progress[0] != '\0') {
+            snprintf(status_buf, sizeof(status_buf), "%s", drives[i].progress);
+        } else {
+            snprintf(status_buf, sizeof(status_buf), "Wiping");
+        }
+
+        fputs("    {\n", mem);
+        fputs("      \"bay\": ", mem); json_escape_str(mem, bay_label); fputs(",\n", mem);
+        fputs("      \"size\": \"\",\n", mem);
+        fputs("      \"model\": ", mem); json_escape_str(mem, drives[i].info); fputs(",\n", mem);
+        fputs("      \"serial\": ", mem); json_escape_str(mem, drives[i].dev_path); fputs(",\n", mem);
+        fputs("      \"status\": ", mem); json_escape_str(mem, status_buf); fputs("\n", mem);
+        fputs("    }", mem);
+    }
+
+    fputs("\n  ]\n}\n", mem);
+    fclose(mem);
+
+    if (out_len) *out_len = json_sz;
+    return json_buf;
+}
+
+static int open_http_status_socket(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+
+    int reuse = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(port);
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 32) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void send_http_response(int client_fd, int status_code, const char *status_text,
+                               const char *content_type, const char *body, size_t body_len) {
+    char header[512];
+    int hlen = snprintf(
+        header,
+        sizeof(header),
+                        "HTTP/1.1 %d %s\r\n"
+                        "Content-Type: %s\r\n"
+                        "Content-Length: %zu\r\n"
+                        "Cache-Control: no-store\r\n"
+                        "Connection: close\r\n\r\n",
+                        status_code,
+                        status_text,
+                        content_type,
+                        body_len
+    );
+
+    if (hlen > 0) {
+        size_t sent = 0;
+        while (sent < (size_t)hlen) {
+            ssize_t w = send(client_fd, header + sent, (size_t)hlen - sent, MSG_NOSIGNAL);
+            if (w <= 0) break;
+            sent += (size_t)w;
+        }
+    }
+
+    if (body && body_len > 0) {
+        size_t sent = 0;
+        while (sent < body_len) {
+            ssize_t w = send(client_fd, body + sent, body_len - sent, MSG_NOSIGNAL);
+            if (w <= 0) break;
+            sent += (size_t)w;
+        }
+    }
+}
+
+static void service_http_status(int listen_fd) {
+    if (listen_fd < 0) return;
+
+    for (;;) {
+        struct sockaddr_in client_addr;
+        socklen_t addr_len = sizeof(client_addr);
+        int client_fd = accept(listen_fd, (struct sockaddr *)&client_addr, &addr_len);
+        if (client_fd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            break;
+        }
+
+        char req_buf[1024];
+        ssize_t rlen = recv(client_fd, req_buf, sizeof(req_buf) - 1, 0);
+        if (rlen > 0) {
+            req_buf[rlen] = '\0';
+            char method[16] = {0};
+            char path[256] = {0};
+            sscanf(req_buf, "%15s %255s", method, path);
+
+            if (strcmp(method, "GET") != 0) {
+                const char *msg = "{\"error\":\"method_not_allowed\"}";
+                send_http_response(client_fd, 405, "Method Not Allowed",
+                                   "application/json", msg, strlen(msg));
+            } else if (strcmp(path, "/api/status") == 0 || strcmp(path, "/") == 0) {
+                size_t json_len = 0;
+                char *json_body = build_status_json(&json_len);
+                if (json_body) {
+                    send_http_response(client_fd, 200, "OK",
+                                       "application/json", json_body, json_len);
+                    free(json_body);
+                } else {
+                    const char *msg = "{\"error\":\"out_of_memory\"}";
+                    send_http_response(client_fd, 500, "Internal Server Error",
+                                       "application/json", msg, strlen(msg));
+                }
+            } else {
+                const char *msg = "{\"error\":\"not_found\"}";
+                send_http_response(client_fd, 404, "Not Found",
+                                   "application/json", msg, strlen(msg));
+            }
+        }
+
+        close(client_fd);
+    }
+}
+
 int main(int argc, char **argv) {
     if (geteuid() != 0) {
         fprintf(stderr, "Error: hotplug must be run as root.\n");
@@ -1905,6 +1966,11 @@ int main(int argc, char **argv) {
 
     detect_protected_disks();
     int nl_sock = open_udev_netlink();
+    int http_sock = open_http_status_socket(HTTP_STATUS_PORT);
+    if (http_sock < 0) {
+        fprintf(stderr, "Warning: could not bind HTTP status port %d: %s\n",
+                HTTP_STATUS_PORT, strerror(errno));
+    }
 
     initscr();
     raw();
@@ -1915,10 +1981,10 @@ int main(int argc, char **argv) {
 
     step0_startup_countdown();
     if (keep_running) {
-        step1_drive_selection();
+        step1_drive_selection(http_sock);
     }
     if (keep_running) {
-        step2_monitor_dashboard(nl_sock);
+        step2_monitor_dashboard(nl_sock, http_sock);
     }
 
     int rows, cols;
@@ -1934,6 +2000,7 @@ int main(int argc, char **argv) {
     terminate_all_wipes();
 
     endwin();
+    if (http_sock >= 0) close(http_sock);
     if (nl_sock >= 0) close(nl_sock);
     printf("Exited cleanly. All running wipes terminated. Logs preserved at: %s\n", log_dir);
     return 0;
