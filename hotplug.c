@@ -20,6 +20,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <scsi/sg.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -57,12 +59,16 @@ typedef struct {
     char dev_path[64];      /* e.g. /dev/sda */
     char by_path[256];      /* e.g. pci-0000:00:17.0-ata-1 */
     char dev_name[32];      /* e.g. sda */
-    char info[256];         /* Size, Model / Serial */
+    char size[32];          /* e.g. 4.3 GB */
+    char model[128];        /* e.g. ST34342A */
+    char serial[128];       /* e.g. VGD88464 */
+    char info[256];         /* Formatted TUI column: Size, Model / Serial */
     char progress[256];     /* Latest parsed nwipe progress line */
     char log_path[512];     /* Per-drive log file path */
     pid_t pid;
     DriveState state;
     int exit_code;
+    int info_refresh_tries; /* Re-check ATA IDENTIFY briefly after hot-plug */
 } DriveSlot;
 
 typedef struct {
@@ -386,24 +392,156 @@ static void read_sysfs_str(const char *path, char *out, size_t out_sz) {
     fclose(fp);
 }
 
+static bool parse_ata_identify_buffer(const unsigned char data[512],
+                                      char *model_out, size_t model_sz,
+                                      char *serial_out, size_t serial_sz) {
+    /* Verify valid ATA IDENTIFY response (not all zeros/0xFF) */
+    bool has_data = false;
+    for (int i = 20; i < 94; i++) {
+        if (data[i] != 0x00 && data[i] != 0xFF) {
+            has_data = true;
+            break;
+        }
+    }
+    if (!has_data) return false;
+
+    /* Words 10..19 (bytes 20..39): Serial Number (20 ASCII chars, byte-swapped per word) */
+    if (serial_out && serial_sz > 0) {
+        char raw_sn[21] = {0};
+        for (int i = 0; i < 10; i++) {
+            raw_sn[i * 2]     = (char)data[20 + i * 2 + 1];
+            raw_sn[i * 2 + 1] = (char)data[20 + i * 2];
+        }
+        char *s = raw_sn;
+        while (*s && isspace((unsigned char)*s)) s++;
+        size_t l = strlen(s);
+        while (l > 0 && isspace((unsigned char)s[l - 1])) s[--l] = 0;
+        snprintf(serial_out, serial_sz, "%s", s);
+    }
+
+    /* Words 27..46 (bytes 54..93): Model Number (40 ASCII chars, byte-swapped per word) */
+    if (model_out && model_sz > 0) {
+        char raw_md[41] = {0};
+        for (int i = 0; i < 20; i++) {
+            raw_md[i * 2]     = (char)data[54 + i * 2 + 1];
+            raw_md[i * 2 + 1] = (char)data[54 + i * 2];
+        }
+        char *m = raw_md;
+        while (*m && isspace((unsigned char)*m)) m++;
+        size_t l = strlen(m);
+        while (l > 0 && isspace((unsigned char)m[l - 1])) m[--l] = 0;
+        snprintf(model_out, model_sz, "%s", m);
+    }
+
+    return true;
+}
+
+static bool sg_ata_identify_try(int fd, bool use_12byte,
+                                char *model_out, size_t model_sz,
+                                char *serial_out, size_t serial_sz) {
+    unsigned char cdb16[16] = {0};
+    unsigned char cdb12[12] = {0};
+    unsigned char data[512] = {0};
+    unsigned char sense[32] = {0};
+
+    sg_io_hdr_t io_hdr;
+    memset(&io_hdr, 0, sizeof(io_hdr));
+    io_hdr.interface_id = 'S';
+    io_hdr.mx_sb_len = sizeof(sense);
+    io_hdr.dxfer_direction = SG_DXFER_FROM_DEV;
+    io_hdr.dxfer_len = sizeof(data);
+    io_hdr.dxferp = data;
+    io_hdr.sbp = sense;
+    io_hdr.timeout = 2000;
+
+    if (!use_12byte) {
+        /* SCSI ATA PASS-THROUGH (16) for ATA IDENTIFY DEVICE (0xEC) */
+        cdb16[0] = 0x85;        /* ATA PASS-THROUGH (16) */
+        cdb16[1] = (4 << 1);    /* Protocol: PIO Data-In (4) */
+        cdb16[2] = 0x0e;        /* T_DIR=1 (from dev), BYT_BLOK=1, T_LENGTH=2 (sector count) */
+        cdb16[6] = 1;           /* Sector count = 1 (512 bytes) */
+        cdb16[14] = 0xEC;       /* ATA Command: IDENTIFY DEVICE */
+        io_hdr.cmd_len = sizeof(cdb16);
+        io_hdr.cmdp = cdb16;
+    } else {
+        /* SCSI ATA PASS-THROUGH (12) for older USB-IDE/SATA bridges (JMicron, Sunplus, etc.) */
+        cdb12[0] = 0xA1;        /* ATA PASS-THROUGH (12) */
+        cdb12[1] = (4 << 1);    /* Protocol: PIO Data-In (4) */
+        cdb12[2] = 0x0e;        /* T_DIR=1 (from dev), BYT_BLOK=1, T_LENGTH=2 (sector count) */
+        cdb12[4] = 1;           /* Sector count = 1 (512 bytes) */
+        cdb12[9] = 0xEC;        /* ATA Command: IDENTIFY DEVICE */
+        io_hdr.cmd_len = sizeof(cdb12);
+        io_hdr.cmdp = cdb12;
+    }
+
+    if (ioctl(fd, SG_IO, &io_hdr) == 0 &&
+        (io_hdr.status == 0 || io_hdr.status == 2 /* CHECK_CONDITION with ATA descriptor */)) {
+        return parse_ata_identify_buffer(data, model_out, model_sz, serial_out, serial_sz);
+    }
+    return false;
+}
+
+static bool get_ata_identify_strings(const char *dev_name,
+                                     char *model_out, size_t model_sz,
+                                     char *serial_out, size_t serial_sz) {
+    char dev_path[64];
+    snprintf(dev_path, sizeof(dev_path), "/dev/%s", dev_name);
+
+    int fd = open(dev_path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return false;
+
+    bool ok = false;
+    /* Retry up to 4 times: freshly hot-plugged USB bridges often return Unit Attention
+     * (Sense Key 0x06) or Not Ready (0x02) on initial SG_IO calls after bus reset.
+     * Try both 16-byte (0x85) and 12-byte (0xA1) SAT pass-through opcodes. */
+    for (int attempt = 0; attempt < 4 && !ok; attempt++) {
+        if (attempt > 0) {
+            usleep(250000);
+        }
+        if (sg_ata_identify_try(fd, false, model_out, model_sz, serial_out, serial_sz)) {
+            ok = true;
+            break;
+        }
+        if (sg_ata_identify_try(fd, true, model_out, model_sz, serial_out, serial_sz)) {
+            ok = true;
+            break;
+        }
+    }
+
+    close(fd);
+    return ok;
+}
+
 static void get_drive_serial(const char *dev_name, char *serial, size_t serial_sz) {
     char path[256];
-    serial[0] = '\0';
+    serial[0] = 0;
 
-    /* 1. Standard sysfs device/serial (NVMe, SCSI/SATA in modern kernels, virtio) */
+    /* 1. For sd* devices (SATA/SAS/USB), query ATA IDENTIFY DEVICE directly first so we
+     *    get the real drive serial rather than a USB bridge's own serial number. */
+    if (strncmp(dev_name, "sd", 2) == 0) {
+        if (get_ata_identify_strings(dev_name, NULL, 0, serial, serial_sz) && serial[0] != 0) {
+            return;
+        }
+    }
+
+    /* 2. Standard sysfs device/serial (NVMe, native SATA/AHCI in modern kernels, virtio) */
     snprintf(path, sizeof(path), "/sys/block/%s/device/serial", dev_name);
     read_sysfs_str(path, serial, serial_sz);
-    if (serial[0] != '\0') return;
+    if (serial[0] != 0) return;
 
-    /* 2. Direct block serial attribute (e.g. virtio-blk) */
+    /* 3. Direct block serial attribute (e.g. virtio-blk) */
     snprintf(path, sizeof(path), "/sys/block/%s/serial", dev_name);
     read_sysfs_str(path, serial, serial_sz);
-    if (serial[0] != '\0') return;
+    if (serial[0] != 0) return;
 
-    /* 3. Fallback to /dev/disk/by-id symlinks (useful for USB enclosures and older kernels) */
+    /* 4. Fallback to /dev/disk/by-id symlinks with bus priority (ata- > nvme- > usb- > scsi-)
+     *    so an ATA symlink always beats a USB bridge serial symlink. */
     DIR *d = opendir("/dev/disk/by-id");
     if (d) {
         struct dirent *de;
+        char best_serial[128] = "";
+        int best_priority = 99;
+
         while ((de = readdir(d)) != NULL) {
             if (de->d_name[0] == '.') continue;
             if (strstr(de->d_name, "-part") != NULL) continue;
@@ -419,30 +557,152 @@ static void get_drive_serial(const char *dev_name, char *serial, size_t serial_s
                 const char *base = strrchr(resolved, '/');
                 base = base ? base + 1 : resolved;
                 if (strcmp(base, dev_name) == 0) {
-                    const char *underscore = strrchr(de->d_name, '_');
-                    if (underscore && *(underscore + 1) != '\0') {
-                        snprintf(serial, serial_sz, "%s", underscore + 1);
-                        break;
+                    int prio = 50;
+                    if (strncmp(de->d_name, "ata-", 4) == 0) prio = 1;
+                    else if (strncmp(de->d_name, "nvme-", 5) == 0) prio = 2;
+                    else if (strncmp(de->d_name, "usb-", 4) == 0) prio = 3;
+                    else if (strncmp(de->d_name, "scsi-", 5) == 0) prio = 4;
+
+                    if (prio < best_priority) {
+                        const char *underscore = strrchr(de->d_name, '_');
+                        if (underscore && *(underscore + 1) != 0) {
+                            char tmp[128];
+                            snprintf(tmp, sizeof(tmp), "%s", underscore + 1);
+                            char *lun = strstr(tmp, "-0:");
+                            if (!lun) lun = strchr(tmp, ':');
+                            if (lun) *lun = 0;
+                            if (tmp[0] != 0) {
+                                snprintf(best_serial, sizeof(best_serial), "%s", tmp);
+                                best_priority = prio;
+                            }
+                        }
                     }
                 }
             }
         }
         closedir(d);
+
+        if (best_serial[0] != 0) {
+            snprintf(serial, serial_sz, "%s", best_serial);
+            return;
+        }
     }
 
-    if (serial[0] == '\0') {
+    if (serial[0] == 0) {
         snprintf(serial, serial_sz, "Unknown");
     }
 }
 
-static void get_drive_info(const char *dev_name, char *out, size_t out_sz) {
-    char path[256], model[128], serial[128], size_str[64], cap_col[24];
+static void get_drive_model(const char *dev_name, char *model, size_t model_sz) {
+    char path[256], vendor[64];
+    model[0] = 0;
+    vendor[0] = 0;
+
+    /* 1. Try /dev/disk/by-id symlinks first: preserves full ATA/USB model string
+     *    even when a USB-SATA bridge splits/truncates SCSI INQUIRY vendor+model. */
+    DIR *d = opendir("/dev/disk/by-id");
+    if (d) {
+        struct dirent *de;
+        char best_model[256] = "";
+        int best_priority = 99;
+
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            if (strstr(de->d_name, "-part") != NULL) continue;
+            if (strncmp(de->d_name, "wwn-", 4) == 0 ||
+                strncmp(de->d_name, "nvme-eui.", 9) == 0) {
+                continue;
+            }
+
+            char link_path[320];
+            char resolved[PATH_MAX];
+            snprintf(link_path, sizeof(link_path), "/dev/disk/by-id/%s", de->d_name);
+            if (realpath(link_path, resolved) != NULL) {
+                const char *base = strrchr(resolved, '/');
+                base = base ? base + 1 : resolved;
+                if (strcmp(base, dev_name) == 0) {
+                    int prio = 50;
+                    const char *mstart = de->d_name;
+                    if (strncmp(de->d_name, "ata-", 4) == 0) {
+                        prio = 1;
+                        mstart = de->d_name + 4;
+                    } else if (strncmp(de->d_name, "nvme-", 5) == 0) {
+                        prio = 2;
+                        mstart = de->d_name + 5;
+                    } else if (strncmp(de->d_name, "usb-", 4) == 0) {
+                        prio = 3;
+                        mstart = de->d_name + 4;
+                    } else if (strncmp(de->d_name, "scsi-", 5) == 0) {
+                        prio = 4;
+                        mstart = de->d_name + 5;
+                    }
+
+                    if (prio < best_priority) {
+                        char tmp[256];
+                        snprintf(tmp, sizeof(tmp), "%s", mstart);
+
+                        /* Strip trailing _SERIAL (and optional :0 / -0:0 USB LUN suffix) */
+                        char *underscore = strrchr(tmp, '_');
+                        if (underscore && underscore > tmp) {
+                            *underscore = 0;
+                        }
+
+                        /* Replace udev whitespace underscores with spaces */
+                        for (char *p = tmp; *p; p++) {
+                            if (*p == '_') *p = ' ';
+                        }
+
+                        /* Trim trailing spaces */
+                        size_t l = strlen(tmp);
+                        while (l > 0 && isspace((unsigned char)tmp[l - 1])) {
+                            tmp[--l] = 0;
+                        }
+
+                        if (tmp[0] != 0) {
+                            snprintf(best_model, sizeof(best_model), "%s", tmp);
+                            best_priority = prio;
+                        }
+                    }
+                }
+            }
+        }
+        closedir(d);
+
+        if (best_model[0] != 0) {
+            snprintf(model, model_sz, "%s", best_model);
+            return;
+        }
+    }
+
+    /* 2. Fallback to sysfs /sys/block/<dev>/device/model (prepend vendor if non-ATA) */
+    snprintf(path, sizeof(path), "/sys/block/%s/device/model", dev_name);
+    read_sysfs_str(path, model, model_sz);
+
+    snprintf(path, sizeof(path), "/sys/block/%s/device/vendor", dev_name);
+    read_sysfs_str(path, vendor, sizeof(vendor));
+
+    if (model[0] != 0) {
+        if (vendor[0] != 0 && strcasecmp(vendor, "ATA") != 0 &&
+            strncasecmp(model, vendor, strlen(vendor)) != 0) {
+            char raw_model[64];
+            snprintf(raw_model, sizeof(raw_model), "%.63s", model);
+            snprintf(model, model_sz, "%.31s %.95s", vendor, raw_model);
+        }
+        return;
+    }
+
+    snprintf(model, model_sz, "Unknown Model");
+}
+
+static void get_drive_details(const char *dev_name,
+                              char *size_out, size_t size_sz,
+                              char *model_out, size_t model_sz,
+                              char *serial_out, size_t serial_sz,
+                              char *info_out, size_t info_sz) {
+    char path[256], model[128], serial[128], size_str[64], cap_col[32];
     unsigned long long sectors = 0;
 
-    snprintf(path, sizeof(path), "/sys/block/%s/device/model", dev_name);
-    read_sysfs_str(path, model, sizeof(model));
-    if (model[0] == '\0') strcpy(model, "Unknown Model");
-
+    get_drive_model(dev_name, model, sizeof(model));
     get_drive_serial(dev_name, serial, sizeof(serial));
 
     snprintf(path, sizeof(path), "/sys/block/%s/size", dev_name);
@@ -456,8 +716,17 @@ static void get_drive_info(const char *dev_name, char *out, size_t out_sz) {
         snprintf(cap_col, sizeof(cap_col), "%.1f GB", gb);
     }
 
-    /* Fixed 9-char width for capacity keeps Model aligned while saving horizontal space */
-    snprintf(out, out_sz, "%-9s %s / %s", cap_col, model, serial);
+    if (size_out && size_sz > 0) snprintf(size_out, size_sz, "%s", cap_col);
+    if (model_out && model_sz > 0) snprintf(model_out, model_sz, "%s", model);
+    if (serial_out && serial_sz > 0) snprintf(serial_out, serial_sz, "%s", serial);
+    if (info_out && info_sz > 0) {
+        /* Fixed 9-char width for capacity keeps Model aligned while saving horizontal space */
+        snprintf(info_out, info_sz, "%-9s %s / %s", cap_col, model, serial);
+    }
+}
+
+static void get_drive_info(const char *dev_name, char *out, size_t out_sz) {
+    get_drive_details(dev_name, NULL, 0, NULL, 0, NULL, 0, out, out_sz);
 }
 
 static void get_by_path_for_dev(const char *dev_name, char *out, size_t out_sz) {
@@ -467,6 +736,7 @@ static void get_by_path_for_dev(const char *dev_name, char *out, size_t out_sz) 
     DIR *d = opendir("/dev/disk/by-path");
     if (!d) return;
 
+    char fallback_usbv[256] = "";
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] == '.') continue;
@@ -481,13 +751,23 @@ static void get_by_path_for_dev(const char *dev_name, char *out, size_t out_sz) 
             const char *base = strrchr(resolved, '/');
             base = base ? base + 1 : resolved;
             if (strcmp(base, dev_name) == 0) {
-                /* Store only the symlink filename (without /dev/disk/by-path/) */
-                snprintf(out, out_sz, "%s", de->d_name);
-                break;
+                /* Prefer canonical -usb- symlink over -usbv2-/-usbv3- aliases */
+                if (strstr(de->d_name, "-usbv") != NULL) {
+                    snprintf(fallback_usbv, sizeof(fallback_usbv), "%s", de->d_name);
+                } else {
+                    /* Store only the symlink filename (without /dev/disk/by-path/) */
+                    snprintf(out, out_sz, "%s", de->d_name);
+                    closedir(d);
+                    return;
+                }
             }
         }
     }
     closedir(d);
+
+    if (fallback_usbv[0] != '\0') {
+        snprintf(out, out_sz, "%s", fallback_usbv);
+    }
 }
 
 /* ============================================================================
@@ -544,7 +824,12 @@ static void start_wipe_drive(const char *dev_name) {
     snprintf(slot->dev_path, sizeof(slot->dev_path), "%s", dev_path);
     snprintf(slot->dev_name, sizeof(slot->dev_name), "%s", dev_name);
     get_by_path_for_dev(dev_name, slot->by_path, sizeof(slot->by_path));
-    get_drive_info(dev_name, slot->info, sizeof(slot->info));
+    get_drive_details(dev_name,
+                      slot->size, sizeof(slot->size),
+                      slot->model, sizeof(slot->model),
+                      slot->serial, sizeof(slot->serial),
+                      slot->info, sizeof(slot->info));
+    slot->info_refresh_tries = 5;
     snprintf(slot->log_path, sizeof(slot->log_path), "%s/%s.log", log_dir, dev_name);
     strcpy(slot->progress, "Starting nwipe...");
 
@@ -1019,37 +1304,71 @@ static void step0_startup_countdown(void) {
     }
 }
 
-static void step1_drive_selection(int http_sock) {
-    char avail_names[MAX_DRIVES][32];
-    char avail_by_path[MAX_DRIVES][256];
-    char avail_info[MAX_DRIVES][256];
-    bool is_mounted[MAX_DRIVES] = {false};
-    bool selected[MAX_DRIVES] = {false};
-    int count = 0;
+static void scan_available_disks(char avail_names[][32],
+                                 char avail_by_path[][256],
+                                 char avail_info[][256],
+                                 bool is_mounted[],
+                                 bool selected[],
+                                 int *count,
+                                 bool force_refresh) {
+    char prev_names[MAX_DRIVES][32];
+    char prev_by_path[MAX_DRIVES][256];
+    char prev_info[MAX_DRIVES][256];
+    bool prev_selected[MAX_DRIVES];
+    int prev_count = *count;
+    if (prev_count > MAX_DRIVES) prev_count = MAX_DRIVES;
 
+    for (int i = 0; i < prev_count; i++) {
+        snprintf(prev_names[i], 32, "%s", avail_names[i]);
+        snprintf(prev_by_path[i], 256, "%s", avail_by_path[i]);
+        snprintf(prev_info[i], 256, "%s", avail_info[i]);
+        prev_selected[i] = selected[i];
+    }
+
+    int new_count = 0;
     DIR *d = opendir("/sys/block");
     if (d) {
         struct dirent *de;
-        while ((de = readdir(d)) != NULL && count < MAX_DRIVES) {
+        while ((de = readdir(d)) != NULL && new_count < MAX_DRIVES) {
             if (de->d_name[0] == '.') continue;
-            if (strlen(de->d_name) >= sizeof(avail_names[0])) continue;
+            if (strlen(de->d_name) >= 32) continue;
             if (!is_whole_disk_name(de->d_name)) continue;
             if (is_protected_disk(de->d_name)) continue;
 
-            snprintf(avail_names[count], sizeof(avail_names[count]), "%s", de->d_name);
-            get_by_path_for_dev(de->d_name, avail_by_path[count], sizeof(avail_by_path[count]));
-            get_drive_info(de->d_name, avail_info[count], sizeof(avail_info[count]));
-            is_mounted[count] = is_disk_mounted(de->d_name);
-            count++;
+            snprintf(avail_names[new_count], 32, "%s", de->d_name);
+            is_mounted[new_count] = is_disk_mounted(de->d_name);
+            selected[new_count] = false;
+
+            int cached_idx = -1;
+            for (int k = 0; k < prev_count; k++) {
+                if (strcmp(prev_names[k], de->d_name) == 0) {
+                    selected[new_count] = prev_selected[k];
+                    cached_idx = k;
+                    break;
+                }
+            }
+
+            if (!force_refresh && cached_idx >= 0 &&
+                strstr(prev_info[cached_idx], "Unknown") == NULL) {
+                snprintf(avail_by_path[new_count], 256, "%s", prev_by_path[cached_idx]);
+                snprintf(avail_info[new_count], 256, "%s", prev_info[cached_idx]);
+                if (strncmp(avail_by_path[new_count], "/dev/", 5) == 0) {
+                    get_by_path_for_dev(de->d_name, avail_by_path[new_count], 256);
+                }
+            } else {
+                get_by_path_for_dev(de->d_name, avail_by_path[new_count], 256);
+                get_drive_info(de->d_name, avail_info[new_count], 256);
+            }
+            new_count++;
         }
         closedir(d);
     }
 
-    for (int i = 0; i < count - 1; i++) {
-        for (int j = i + 1; j < count; j++) {
+    for (int i = 0; i < new_count - 1; i++) {
+        for (int j = i + 1; j < new_count; j++) {
             if (strcmp(avail_names[i], avail_names[j]) > 0) {
                 char tmp_n[32], tmp_bp[256], tmp_i[256];
-                bool tmp_m;
+                bool tmp_m, tmp_s;
                 strcpy(tmp_n, avail_names[i]);
                 strcpy(avail_names[i], avail_names[j]);
                 strcpy(avail_names[j], tmp_n);
@@ -1062,10 +1381,25 @@ static void step1_drive_selection(int http_sock) {
                 tmp_m = is_mounted[i];
                 is_mounted[i] = is_mounted[j];
                 is_mounted[j] = tmp_m;
+                tmp_s = selected[i];
+                selected[i] = selected[j];
+                selected[j] = tmp_s;
             }
         }
     }
 
+    *count = new_count;
+}
+
+static void step1_drive_selection(int nl_sock, int http_sock) {
+    char avail_names[MAX_DRIVES][32];
+    char avail_by_path[MAX_DRIVES][256];
+    char avail_info[MAX_DRIVES][256];
+    bool is_mounted[MAX_DRIVES] = {false};
+    bool selected[MAX_DRIVES] = {false};
+    int count = 0;
+
+    scan_available_disks(avail_names, avail_by_path, avail_info, is_mounted, selected, &count, true);
     if (count == 0) return;
 
     int cursor = 0;
@@ -1074,6 +1408,22 @@ static void step1_drive_selection(int http_sock) {
 
     timeout(1000);
     while (keep_running) {
+        /* Drain pending netlink uevents without auto-wiping; invalidate cache on hot-plug change */
+        bool uevent_seen = false;
+        if (nl_sock >= 0) {
+            char nl_buf[4096];
+            while (recv(nl_sock, nl_buf, sizeof(nl_buf), 0) > 0) {
+                uevent_seen = true;
+            }
+        }
+        scan_available_disks(avail_names, avail_by_path, avail_info, is_mounted, selected, &count, uevent_seen);
+        if (cursor >= count) {
+            cursor = (count > 0) ? (count - 1) : 0;
+        }
+        if (scroll_offset >= count) {
+            scroll_offset = 0;
+        }
+
         int rows, cols;
         getmaxyx(stdscr, rows, cols);
 
@@ -1219,23 +1569,29 @@ static void step1_drive_selection(int http_sock) {
 
         status_msg[0] = '\0';
         if (ch == KEY_UP || ch == 'k') {
-            cursor = (cursor - 1 + count) % count;
+            if (count > 0) cursor = (cursor - 1 + count) % count;
         } else if (ch == KEY_DOWN || ch == 'j') {
-            cursor = (cursor + 1) % count;
+            if (count > 0) cursor = (cursor + 1) % count;
         } else if (ch == KEY_PPAGE) {
-            cursor -= visible_items;
-            if (cursor < 0) cursor = 0;
+            if (count > 0) {
+                cursor -= visible_items;
+                if (cursor < 0) cursor = 0;
+            }
         } else if (ch == KEY_NPAGE) {
-            cursor += visible_items;
-            if (cursor >= count) cursor = count - 1;
+            if (count > 0) {
+                cursor += visible_items;
+                if (cursor >= count) cursor = count - 1;
+            }
         } else if (ch == 'p' || ch == 'P') {
             show_by_path = !show_by_path;
         } else if (ch == ' ') {
-            if (is_mounted[cursor] && !opt_force) {
-                snprintf(status_msg, sizeof(status_msg),
-                         "/dev/%s is mounted and cannot be selected without --force.", avail_names[cursor]);
-            } else {
-                selected[cursor] = !selected[cursor];
+            if (count > 0) {
+                if (is_mounted[cursor] && !opt_force) {
+                    snprintf(status_msg, sizeof(status_msg),
+                             "/dev/%s is mounted and cannot be selected without --force.", avail_names[cursor]);
+                } else {
+                    selected[cursor] = !selected[cursor];
+                }
             }
         } else if (ch == 'a' || ch == 'A') {
             int skipped = 0;
@@ -1350,6 +1706,33 @@ static void step2_monitor_dashboard(int nl_sock, int http_sock) {
         time_t now = time(NULL);
         if (now - last_poll >= POLL_INTERVAL_SEC) {
             last_poll = now;
+
+            for (int i = 0; i < MAX_DRIVES; i++) {
+                if (drives[i].state == STATE_UNUSED) continue;
+
+                if (drives[i].state == STATE_COMPLETED || drives[i].state == STATE_FAILED) {
+                    char sys_path[128];
+                    snprintf(sys_path, sizeof(sys_path), "/sys/block/%s", drives[i].dev_name);
+                    if (access(sys_path, F_OK) != 0) {
+                        drives[i].state = STATE_UNUSED;
+                        continue;
+                    }
+                }
+
+                if (strncmp(drives[i].by_path, "/dev/", 5) == 0) {
+                    get_by_path_for_dev(drives[i].dev_name, drives[i].by_path, sizeof(drives[i].by_path));
+                }
+                if (strstr(drives[i].info, "Unknown") != NULL || drives[i].info_refresh_tries > 0) {
+                    if (drives[i].info_refresh_tries > 0) {
+                        drives[i].info_refresh_tries--;
+                    }
+                    get_drive_details(drives[i].dev_name,
+                                      drives[i].size, sizeof(drives[i].size),
+                                      drives[i].model, sizeof(drives[i].model),
+                                      drives[i].serial, sizeof(drives[i].serial),
+                                      drives[i].info, sizeof(drives[i].info));
+                }
+            }
 
             for (int i = 0; i < MAX_DRIVES; i++) {
                 if (drives[i].state != STATE_STARTING &&
@@ -1814,9 +2197,9 @@ static char *build_status_json(size_t *out_len) {
 
         fputs("    {\n", mem);
         fputs("      \"bay\": ", mem); json_escape_str(mem, bay_label); fputs(",\n", mem);
-        fputs("      \"size\": \"\",\n", mem);
-        fputs("      \"model\": ", mem); json_escape_str(mem, drives[i].info); fputs(",\n", mem);
-        fputs("      \"serial\": ", mem); json_escape_str(mem, drives[i].dev_path); fputs(",\n", mem);
+        fputs("      \"size\": ", mem); json_escape_str(mem, drives[i].size); fputs(",\n", mem);
+        fputs("      \"model\": ", mem); json_escape_str(mem, drives[i].model); fputs(",\n", mem);
+        fputs("      \"serial\": ", mem); json_escape_str(mem, drives[i].serial); fputs(",\n", mem);
         fputs("      \"status\": ", mem); json_escape_str(mem, status_buf); fputs("\n", mem);
         fputs("    }", mem);
     }
@@ -1981,7 +2364,7 @@ int main(int argc, char **argv) {
 
     step0_startup_countdown();
     if (keep_running) {
-        step1_drive_selection(http_sock);
+        step1_drive_selection(nl_sock, http_sock);
     }
     if (keep_running) {
         step2_monitor_dashboard(nl_sock, http_sock);
