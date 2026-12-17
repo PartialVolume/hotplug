@@ -46,6 +46,11 @@
 #define CP_DONE      5  /* Black on Green (high-contrast [DONE] badge) */
 #define CP_ERROR     6  /* White on Red (high-contrast [ERROR] / warning badge) */
 
+#define FONT_TOGGLE_SCRIPT "/usr/bin/shredos_toggle_font_size.sh"
+
+static bool has_font_script = false;
+static void toggle_font_size(void);
+
 typedef enum {
     STATE_UNUSED = 0,
     STATE_STARTING,
@@ -452,7 +457,7 @@ static bool sg_ata_identify_try(int fd, bool use_12byte,
     io_hdr.dxfer_len = sizeof(data);
     io_hdr.dxferp = data;
     io_hdr.sbp = sense;
-    io_hdr.timeout = 2000;
+    io_hdr.timeout = 500;
 
     if (!use_12byte) {
         /* SCSI ATA PASS-THROUGH (16) for ATA IDENTIFY DEVICE (0xEC) */
@@ -494,9 +499,9 @@ static bool get_ata_identify_strings(const char *dev_name,
     /* Retry up to 4 times: freshly hot-plugged USB bridges often return Unit Attention
      * (Sense Key 0x06) or Not Ready (0x02) on initial SG_IO calls after bus reset.
      * Try both 16-byte (0x85) and 12-byte (0xA1) SAT pass-through opcodes. */
-    for (int attempt = 0; attempt < 4 && !ok; attempt++) {
+    for (int attempt = 0; attempt < 2 && !ok; attempt++) {
         if (attempt > 0) {
-            usleep(250000);
+            usleep(100000);
         }
         if (sg_ata_identify_try(fd, false, model_out, model_sz, serial_out, serial_sz)) {
             ok = true;
@@ -512,13 +517,14 @@ static bool get_ata_identify_strings(const char *dev_name,
     return ok;
 }
 
-static void get_drive_serial(const char *dev_name, char *serial, size_t serial_sz) {
+static void get_drive_serial(const char *dev_name, char *serial, size_t serial_sz, bool allow_sg_io) {
     char path[256];
     serial[0] = 0;
 
     /* 1. For sd* devices (SATA/SAS/USB), query ATA IDENTIFY DEVICE directly first so we
-     *    get the real drive serial rather than a USB bridge's own serial number. */
-    if (strncmp(dev_name, "sd", 2) == 0) {
+     *    get the real drive serial rather than a USB bridge's own serial number.
+     *    Skip SG_IO when allow_sg_io is false (e.g. 0-sector / empty USB bridge). */
+    if (allow_sg_io && strncmp(dev_name, "sd", 2) == 0) {
         if (get_ata_identify_strings(dev_name, NULL, 0, serial, serial_sz) && serial[0] != 0) {
             return;
         }
@@ -548,9 +554,9 @@ static void get_drive_serial(const char *dev_name, char *serial, size_t serial_s
             if (strncmp(de->d_name, "wwn-", 4) == 0 ||
                 strncmp(de->d_name, "nvme-eui.", 9) == 0) {
                 continue;
-            }
+                }
 
-            char link_path[320];
+                char link_path[320];
             char resolved[PATH_MAX];
             snprintf(link_path, sizeof(link_path), "/dev/disk/by-id/%s", de->d_name);
             if (realpath(link_path, resolved) != NULL) {
@@ -702,12 +708,12 @@ static void get_drive_details(const char *dev_name,
     char path[256], model[128], serial[128], size_str[64], cap_col[32];
     unsigned long long sectors = 0;
 
-    get_drive_model(dev_name, model, sizeof(model));
-    get_drive_serial(dev_name, serial, sizeof(serial));
-
     snprintf(path, sizeof(path), "/sys/block/%s/size", dev_name);
     read_sysfs_str(path, size_str, sizeof(size_str));
     sectors = strtoull(size_str, NULL, 10);
+
+    get_drive_model(dev_name, model, sizeof(model));
+    get_drive_serial(dev_name, serial, sizeof(serial), (sectors > 0));
 
     double gb = (double)(sectors * 512ULL) / (1000.0 * 1000.0 * 1000.0);
     if (gb >= 1000.0) {
@@ -730,44 +736,75 @@ static void get_drive_info(const char *dev_name, char *out, size_t out_sz) {
 }
 
 static void get_by_path_for_dev(const char *dev_name, char *out, size_t out_sz) {
-    /* Fallback to /dev/<dev_name> if no by-path symlink exists */
+    /* Fallback to /dev/<dev_name> if topology cannot be determined */
     snprintf(out, out_sz, "/dev/%s", dev_name);
 
-    DIR *d = opendir("/dev/disk/by-path");
-    if (!d) return;
+    char sys_path[64];
+    char resolved[PATH_MAX];
+    snprintf(sys_path, sizeof(sys_path), "/sys/block/%s", dev_name);
 
-    char fallback_usbv[256] = "";
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] == '.') continue;
-        /* Skip partition symlinks (e.g. -part1) */
-        if (strstr(de->d_name, "-part") != NULL) continue;
+    ssize_t len = readlink(sys_path, resolved, sizeof(resolved) - 1);
+    if (len <= 0) return;
+    resolved[len] = '\0';
 
-        char link_path[320];
-        char resolved[PATH_MAX];
-        snprintf(link_path, sizeof(link_path), "/dev/disk/by-path/%s", de->d_name);
+    /* Typical resolved path:
+     * ../devices/pci0000:00/0000:00:14.0/usb1/1-6/1-6:1.0/host4/target4:0:0/4:0:0:0/block/sda
+     * or for NVMe:
+     * ../devices/pci0000:00/0000:00:1d.0/0000:02:00.0/nvme/nvme0/nvme0n1
+     */
+    const char *pci = strstr(resolved, "/pci");
+    if (!pci) return;
 
-        if (realpath(link_path, resolved) != NULL) {
-            const char *base = strrchr(resolved, '/');
-            base = base ? base + 1 : resolved;
-            if (strcmp(base, dev_name) == 0) {
-                /* Prefer canonical -usb- symlink over -usbv2-/-usbv3- aliases */
-                if (strstr(de->d_name, "-usbv") != NULL) {
-                    snprintf(fallback_usbv, sizeof(fallback_usbv), "%s", de->d_name);
-                } else {
-                    /* Store only the symlink filename (without /dev/disk/by-path/) */
-                    snprintf(out, out_sz, "%s", de->d_name);
-                    closedir(d);
-                    return;
-                }
+    /* Extract PCI slot (e.g. "0000:00:14.0") */
+    const char *slot_start = strchr(pci + 1, '/');
+    if (!slot_start) return;
+    slot_start++;
+    const char *slot_end = strchr(slot_start, '/');
+    if (!slot_end) return;
+
+    char pci_slot[32];
+    size_t slen = (size_t)(slot_end - slot_start);
+    if (slen >= sizeof(pci_slot)) slen = sizeof(pci_slot) - 1;
+    memcpy(pci_slot, slot_start, slen);
+    pci_slot[slen] = '\0';
+
+    /* Look for USB interface (e.g. "/1-6:1.0/") or SATA/ATA host */
+    const char *usb_if = strstr(slot_end, "/usb");
+    if (usb_if) {
+        const char *p = strchr(usb_if + 1, '/');
+        while (p) {
+            p++;
+            const char *next = strchr(p, '/');
+            if (!next) break;
+            if (memchr(p, ':', (size_t)(next - p)) != NULL) {
+                char if_name[64];
+                size_t ilen = (size_t)(next - p);
+                if (ilen >= sizeof(if_name)) ilen = sizeof(if_name) - 1;
+                memcpy(if_name, p, ilen);
+                if_name[ilen] = '\0';
+                snprintf(out, out_sz, "pci-%s-usb-%s", pci_slot, if_name);
+                return;
             }
+            p = next;
         }
     }
-    closedir(d);
 
-    if (fallback_usbv[0] != '\0') {
-        snprintf(out, out_sz, "%s", fallback_usbv);
+    /* Fallback for ATA/SCSI/NVMe: grab the host/ata/target segment */
+    const char *ata = strstr(slot_end, "/ata");
+    if (ata) {
+        const char *end = strchr(ata + 1, '/');
+        if (end) {
+            char ata_name[32];
+            size_t alen = (size_t)(end - (ata + 1));
+            if (alen >= sizeof(ata_name)) alen = sizeof(ata_name) - 1;
+            memcpy(ata_name, ata + 1, alen);
+            ata_name[alen] = '\0';
+            snprintf(out, out_sz, "pci-%s-%s", pci_slot, ata_name);
+            return;
+        }
     }
+
+    snprintf(out, out_sz, "pci-%s-%s", pci_slot, dev_name);
 }
 
 /* ============================================================================
@@ -1399,8 +1436,12 @@ static void step1_drive_selection(int nl_sock, int http_sock) {
     bool selected[MAX_DRIVES] = {false};
     int count = 0;
 
+    draw_chrome("Scanning drives...", "Please wait...");
+    draw_box_panel(2, 1, 5, COLS - 2, "Initializing", false, false, false);
+    mvprintw(4, 4, "Scanning block devices and querying drive info...");
+    refresh();
+
     scan_available_disks(avail_names, avail_by_path, avail_info, is_mounted, selected, &count, true);
-    if (count == 0) return;
 
     int cursor = 0;
     int scroll_offset = 0;
@@ -1427,8 +1468,13 @@ static void step1_drive_selection(int nl_sock, int http_sock) {
         int rows, cols;
         getmaxyx(stdscr, rows, cols);
 
-        draw_chrome("S=Start   Space=Select   a=All   n=None   p=Toggle Path",
-                    "Up/Down/PgUp/PgDn=Scroll   Ctrl+C=Quit");
+        if (has_font_script) {
+            draw_chrome("S=Start   Space=Select   a=All   n=None   p=Toggle Path   F=Font Size",
+                        "Up/Down/PgUp/PgDn=Scroll   Ctrl+C=Quit");
+        } else {
+            draw_chrome("S=Start   Space=Select   a=All   n=None   p=Toggle Path",
+                        "Up/Down/PgUp/PgDn=Scroll   Ctrl+C=Quit");
+        }
 
         int box_w = cols - 2;
         draw_options_box(1, 1, box_w, false);
@@ -1618,6 +1664,8 @@ static void step1_drive_selection(int nl_sock, int http_sock) {
                 }
             }
             break;
+        } else if (has_font_script && (ch == 'f' || ch == 'F')) {
+            toggle_font_size();
         }
     }
     timeout(-1);
@@ -1792,8 +1840,13 @@ static void step2_monitor_dashboard(int nl_sock, int http_sock) {
         int rows, cols;
         getmaxyx(stdscr, rows, cols);
 
-        draw_chrome("Up/Down/PgUp/PgDn=Scroll   Tab=Switch Box   p=Toggle Path   Hot-Plug: ACTIVE",
-                    "WARNING: Inserting a drive into a bay IMMEDIATELY wipes it!   Ctrl+C=Quit");
+        if (has_font_script) {
+            draw_chrome("Up/Down/PgUp/PgDn=Scroll   Tab=Switch Box   p=Toggle Path   F=Font Size   Hot-Plug: ACTIVE",
+                        "WARNING: Inserting a drive into a bay IMMEDIATELY wipes it!   Ctrl+C=Quit");
+        } else {
+            draw_chrome("Up/Down/PgUp/PgDn=Scroll   Tab=Switch Box   p=Toggle Path   Hot-Plug: ACTIVE",
+                        "WARNING: Inserting a drive into a bay IMMEDIATELY wipes it!   Ctrl+C=Quit");
+        }
 
         /* Upper Options box is fixed at rows 1..5 (height 5) */
         int box_w = cols - 2;
@@ -2018,6 +2071,8 @@ static void step2_monitor_dashboard(int nl_sock, int http_sock) {
                     ready_offset = (ready_count > ready_cap) ? (ready_count - ready_cap) : 0;
                 }
             }
+        } else if (has_font_script && (ch == 'f' || ch == 'F')) {
+            toggle_font_size();
         }
     }
 }
@@ -2318,6 +2373,26 @@ static void service_http_status(int listen_fd) {
     }
 }
 
+static void check_font_script(void) {
+    has_font_script = (access(FONT_TOGGLE_SCRIPT, X_OK) == 0);
+}
+
+static void toggle_font_size(void) {
+    if (!has_font_script) return;
+
+    /* Temporarily leave ncurses mode so setfont/script output doesn't corrupt the TUI */
+    def_prog_mode();
+    endwin();
+
+    int rc = system(FONT_TOGGLE_SCRIPT);
+    (void)rc;
+
+    /* Restore ncurses and force a full redraw for the new terminal dimensions */
+    reset_prog_mode();
+    clear();
+    refresh();
+}
+
 int main(int argc, char **argv) {
     if (geteuid() != 0) {
         fprintf(stderr, "Error: hotplug must be run as root.\n");
@@ -2348,6 +2423,7 @@ int main(int argc, char **argv) {
     mkdir(log_dir, 0755);
 
     detect_protected_disks();
+    check_font_script();
     int nl_sock = open_udev_netlink();
     int http_sock = open_http_status_socket(HTTP_STATUS_PORT);
     if (http_sock < 0) {
