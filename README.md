@@ -9,6 +9,14 @@ Video shows no drives initially being selected, system armed with shift S, a dri
 
 <img width="737" height="379" alt="Screenshot_20261210_221129" src="https://github.com/user-attachments/assets/b6d61968-5e7c-43bf-a995-f6cb47499d9b" />
 
+### Build (Recommended)
+cmake -B build
+cmake --build build
+
+The compiled binary will be at build/hotplug. To install it (for example, into /usr/bin during a ShredOS buildroot/image build):
+
+cmake --install build --prefix /usr
+
 ### Compilation
 gcc -O2 -Wall -Wextra -Werror -o hotplug hotplug.c -lncurses
 
