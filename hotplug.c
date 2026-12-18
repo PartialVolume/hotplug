@@ -87,6 +87,8 @@ static char opt_prng[64]     = "";
 static char opt_verify[64]   = "";
 static char opt_blanking[16] = ""; /* "yes", "no", or "" */
 static bool opt_force        = false;
+static bool opt_autonuke     = false;
+static bool opt_notui        = false;
 static bool show_by_path     = false;
 static char extra_args[16][64];
 static int extra_arg_count = 0;
@@ -182,6 +184,10 @@ static void parse_single_token(const char *tok, const char *next_tok, int *consu
     *consumed_next = 0;
     if (strcmp(tok, "--force") == 0 || strcmp(tok, "-f") == 0) {
         opt_force = true;
+    } else if (strcmp(tok, "--autonuke") == 0) {
+        opt_autonuke = true;
+    } else if (strcmp(tok, "--notui") == 0) {
+        opt_notui = true;
     } else if (strncmp(tok, "--method=", 9) == 0) {
         snprintf(opt_method, sizeof(opt_method), "%s", tok + 9);
     } else if ((strcmp(tok, "--method") == 0 || strcmp(tok, "-m") == 0) && next_tok) {
@@ -235,9 +241,9 @@ static void parse_kernel_cmdline(void) {
     }
     fclose(fp);
 
-    char *p = strstr(line, "nwipe_options=");
+    char *p = strstr(line, "hotplug_options=");
     if (!p) return;
-    p += strlen("nwipe_options=");
+    p += strlen("hotplug_options=");
 
     char extracted[1024] = {0};
     if (*p == '"') {
@@ -554,9 +560,9 @@ static void get_drive_serial(const char *dev_name, char *serial, size_t serial_s
             if (strncmp(de->d_name, "wwn-", 4) == 0 ||
                 strncmp(de->d_name, "nvme-eui.", 9) == 0) {
                 continue;
-                }
+            }
 
-                char link_path[320];
+            char link_path[320];
             char resolved[PATH_MAX];
             snprintf(link_path, sizeof(link_path), "/dev/disk/by-id/%s", de->d_name);
             if (realpath(link_path, resolved) != NULL) {
@@ -747,15 +753,9 @@ static void get_by_path_for_dev(const char *dev_name, char *out, size_t out_sz) 
     if (len <= 0) return;
     resolved[len] = '\0';
 
-    /* Typical resolved path:
-     * ../devices/pci0000:00/0000:00:14.0/usb1/1-6/1-6:1.0/host4/target4:0:0/4:0:0:0/block/sda
-     * or for NVMe:
-     * ../devices/pci0000:00/0000:00:1d.0/0000:02:00.0/nvme/nvme0/nvme0n1
-     */
     const char *pci = strstr(resolved, "/pci");
     if (!pci) return;
 
-    /* Extract PCI slot (e.g. "0000:00:14.0") */
     const char *slot_start = strchr(pci + 1, '/');
     if (!slot_start) return;
     slot_start++;
@@ -768,7 +768,6 @@ static void get_by_path_for_dev(const char *dev_name, char *out, size_t out_sz) 
     memcpy(pci_slot, slot_start, slen);
     pci_slot[slen] = '\0';
 
-    /* Look for USB interface (e.g. "/1-6:1.0/") or SATA/ATA host */
     const char *usb_if = strstr(slot_end, "/usb");
     if (usb_if) {
         const char *p = strchr(usb_if + 1, '/');
@@ -789,7 +788,6 @@ static void get_by_path_for_dev(const char *dev_name, char *out, size_t out_sz) 
         }
     }
 
-    /* Fallback for ATA/SCSI/NVMe: grab the host/ata/target segment */
     const char *ata = strstr(slot_end, "/ata");
     if (ata) {
         const char *end = strchr(ata + 1, '/');
@@ -920,7 +918,28 @@ static void start_wipe_drive(const char *dev_name) {
     } else if (pid > 0) {
         slot->pid = pid;
         slot->state = STATE_STARTING;
+        if (opt_notui) {
+            printf("[hotplug] Started wiping %s (%s)\n", slot->dev_path, slot->info);
+            fflush(stdout);
+        }
     }
+}
+
+static void start_all_available_drives(void) {
+    DIR *d = opendir("/sys/block");
+    if (!d) return;
+
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        if (strlen(de->d_name) >= 32) continue;
+        if (!is_whole_disk_name(de->d_name)) continue;
+        if (is_protected_disk(de->d_name)) continue;
+        if (is_disk_mounted(de->d_name) && !opt_force) continue;
+
+        start_wipe_drive(de->d_name);
+    }
+    closedir(d);
 }
 
 static bool log_indicates_wiping_started(const char *log_path) {
@@ -1449,7 +1468,6 @@ static void step1_drive_selection(int nl_sock, int http_sock) {
 
     timeout(1000);
     while (keep_running) {
-        /* Drain pending netlink uevents without auto-wiping; invalidate cache on hot-plug change */
         bool uevent_seen = false;
         if (nl_sock >= 0) {
             char nl_buf[4096];
@@ -1485,7 +1503,6 @@ static void step1_drive_selection(int nl_sock, int http_sock) {
 
         service_http_status(http_sock);
 
-        /* Each drive occupies 2 lines in by-path mode, 1 line in /dev/ mode */
         int lines_per_item = show_by_path ? 2 : 1;
         int inner_rows = list_h - 5;
         if (inner_rows < lines_per_item) inner_rows = lines_per_item;
@@ -1515,7 +1532,6 @@ static void step1_drive_selection(int nl_sock, int http_sock) {
         }
         attroff(COLOR_PAIR(CP_DEFAULT) | A_BOLD);
 
-        /* Account for 7-char "[clear]" badge (instead of 3-char "[X]") */
         int path_col_w = 13;
         int info_col_w = box_w - (path_col_w + 14);
         if (info_col_w < 8) info_col_w = 8;
@@ -1528,7 +1544,6 @@ static void step1_drive_selection(int nl_sock, int http_sock) {
             const char *badge = locked ? "[  -  ]" : (selected[i] ? "[clear]" : "[     ]");
 
             if (show_by_path) {
-                /* Two-line drive entry: line 1 = badge + by-path + mount tag; line 2 = indented size/model/serial */
                 int full_line_w = box_w - 14;
                 if (full_line_w < 8) full_line_w = 8;
                 int indent_info_w = box_w - 17;
@@ -1586,8 +1601,7 @@ static void step1_drive_selection(int nl_sock, int http_sock) {
             }
         }
 
-        /* Dynamic width-aware red warning/status bar */
-        int warn_avail = box_w - 8; /* printable characters inside " %s " at x=3 */
+        int warn_avail = box_w - 8;
         if (warn_avail < 1) warn_avail = 1;
 
         const char *banner_text;
@@ -1738,7 +1752,7 @@ static void process_netlink_events(int nl_sock) {
 }
 
 /* ============================================================================
- * Step 2: Live Monitoring & Hot-Plug Dashboard Loop (Scrollable Panes)
+ * Step 2: Live Monitoring & Hot-Plug Dashboard Loop (Scrollable Panes / Headless)
  * ============================================================================ */
 static void step2_monitor_dashboard(int nl_sock, int http_sock) {
     time_t last_poll = 0;
@@ -1802,9 +1816,18 @@ static void step2_monitor_dashboard(int nl_sock, int http_sock) {
                     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
                         drives[i].state = STATE_COMPLETED;
                         drives[i].exit_code = 0;
+                        if (opt_notui) {
+                            printf("[hotplug] Completed %s (%s)\n", drives[i].dev_path, drives[i].info);
+                            fflush(stdout);
+                        }
                     } else {
                         drives[i].state = STATE_FAILED;
                         drives[i].exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+                        if (opt_notui) {
+                            printf("[hotplug] Failed %s (%s) exit=%d\n",
+                                   drives[i].dev_path, drives[i].info, drives[i].exit_code);
+                            fflush(stdout);
+                        }
                     }
                 }
             }
@@ -1818,6 +1841,11 @@ static void step2_monitor_dashboard(int nl_sock, int http_sock) {
                     update_progress_from_log(&drives[i]);
                 }
             }
+        }
+
+        if (opt_notui) {
+            usleep(250000);
+            continue;
         }
 
         /* Build index lists for Active and Ready drives */
@@ -1848,12 +1876,10 @@ static void step2_monitor_dashboard(int nl_sock, int http_sock) {
                         "WARNING: Inserting a drive into a bay IMMEDIATELY wipes it!   Ctrl+C=Quit");
         }
 
-        /* Upper Options box is fixed at rows 1..5 (height 5) */
         int box_w = cols - 2;
         draw_options_box(1, 1, box_w, true);
 
-        /* Allocate remaining space while preserving BOTH boxes even on small windows */
-        int rem_rows = rows - 8; /* rows 6 .. rows-3 */
+        int rem_rows = rows - 8;
         int ready_h = 0;
         int active_h = 0;
 
@@ -1873,7 +1899,6 @@ static void step2_monitor_dashboard(int nl_sock, int http_sock) {
             ready_h = 0;
         }
 
-        /* Active Wipes Box (always 2 lines per drive in both /dev/ and by-path modes) */
         int active_cap = 1;
         if (active_h >= 3) {
             int active_inner_rows = active_h - 2;
@@ -1911,7 +1936,6 @@ static void step2_monitor_dashboard(int nl_sock, int http_sock) {
                     attroff(COLOR_PAIR(CP_ERROR) | A_BOLD);
                 }
             } else {
-                /* Compute aligned path column width across active drives */
                 int path_w = 13;
                 if (show_by_path) {
                     for (int k = 0; k < active_count; k++) {
@@ -1945,7 +1969,6 @@ static void step2_monitor_dashboard(int nl_sock, int http_sock) {
             }
         }
 
-        /* Ready for Removal Box (1 line in /dev/ mode, 2 lines in by-path mode) */
         int ready_top = 6 + active_h;
         int ready_lines_per_item = show_by_path ? 2 : 1;
         int ready_cap = 1;
@@ -2187,13 +2210,13 @@ static char *build_status_json(size_t *out_len) {
             drives[i].state == STATE_INIT_PRNG ||
             drives[i].state == STATE_WIPING) {
             wiping_count++;
-        pct_sum += extract_progress_pct(drives[i].progress);
-        pct_samples++;
-            } else if (drives[i].state == STATE_COMPLETED) {
-                ready_ok_count++;
-            } else if (drives[i].state == STATE_FAILED) {
-                ready_fail_count++;
-            }
+            pct_sum += extract_progress_pct(drives[i].progress);
+            pct_samples++;
+        } else if (drives[i].state == STATE_COMPLETED) {
+            ready_ok_count++;
+        } else if (drives[i].state == STATE_FAILED) {
+            ready_fail_count++;
+        }
     }
 
     const char *overall_state = "idle";
@@ -2378,7 +2401,7 @@ static void check_font_script(void) {
 }
 
 static void toggle_font_size(void) {
-    if (!has_font_script) return;
+    if (!has_font_script || opt_notui) return;
 
     /* Temporarily leave ncurses mode so setfont/script output doesn't corrupt the TUI */
     def_prog_mode();
@@ -2409,6 +2432,11 @@ int main(int argc, char **argv) {
         i += consumed;
     }
 
+    if (opt_notui && !opt_autonuke) {
+        fprintf(stderr, "Error: --notui requires --autonuke. Please pass --autonuke as well.\n");
+        return 1;
+    }
+
     time_t t = time(NULL);
     struct tm tm_info;
     localtime_r(&t, &tm_info);
@@ -2431,34 +2459,51 @@ int main(int argc, char **argv) {
                 HTTP_STATUS_PORT, strerror(errno));
     }
 
-    initscr();
-    raw();
-    noecho();
-    keypad(stdscr, TRUE);
-    curs_set(0);
-    init_colors_nwipe();
-
-    step0_startup_countdown();
-    if (keep_running) {
-        step1_drive_selection(nl_sock, http_sock);
+    if (!opt_notui) {
+        initscr();
+        raw();
+        noecho();
+        keypad(stdscr, TRUE);
+        curs_set(0);
+        init_colors_nwipe();
+    } else {
+        printf("[hotplug] Headless mode (--notui --autonuke). Logs: %s\n", log_dir);
+        fflush(stdout);
     }
+
+    if (opt_autonuke) {
+        start_all_available_drives();
+    } else {
+        step0_startup_countdown();
+        if (keep_running) {
+            step1_drive_selection(nl_sock, http_sock);
+        }
+    }
+
     if (keep_running) {
         step2_monitor_dashboard(nl_sock, http_sock);
     }
 
-    int rows, cols;
-    getmaxyx(stdscr, rows, cols);
-    (void)rows;
-    draw_chrome("Stopping active nwipe processes...", "Please wait...");
-    draw_box_panel(2, 1, 5, cols - 2, "Shutting Down", false, false, false);
-    attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
-    mvprintw(4, 4, "Terminating any active wipes and cleaning up...");
-    attroff(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
-    refresh();
+    if (!opt_notui) {
+        int rows, cols;
+        getmaxyx(stdscr, rows, cols);
+        (void)rows;
+        draw_chrome("Stopping active nwipe processes...", "Please wait...");
+        draw_box_panel(2, 1, 5, cols - 2, "Shutting Down", false, false, false);
+        attron(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+        mvprintw(4, 4, "Terminating any active wipes and cleaning up...");
+        attroff(COLOR_PAIR(CP_ACTIVE) | A_BOLD);
+        refresh();
+    } else {
+        printf("[hotplug] Terminating any active wipes and cleaning up...\n");
+        fflush(stdout);
+    }
 
     terminate_all_wipes();
 
-    endwin();
+    if (!opt_notui) {
+        endwin();
+    }
     if (http_sock >= 0) close(http_sock);
     if (nl_sock >= 0) close(nl_sock);
     printf("Exited cleanly. All running wipes terminated. Logs preserved at: %s\n", log_dir);
