@@ -33,7 +33,7 @@
 #include <netinet/in.h>
 #include <math.h>
 
-#define APP_TITLE "ShredOS Parallel Nwipe Manager V1.0"
+#define APP_TITLE "ShredOS Parallel Nwipe Manager V1.1"
 #define MAX_DRIVES 128
 #define MAX_CMDLINE 4096
 #define POLL_INTERVAL_SEC 1
