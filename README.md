@@ -22,5 +22,9 @@ cmake --install build --prefix /usr
 
 and run with sudo ./hotplug
 
+### Advanced Users - embedded HTTP/JSON server
+
+[HTTP API & PDF Share Reference](HTTP_API_REFERNCE.md)
+
 ### Status
 Beta release for testing - Use with Caution. It is designed to autonuke inserted drives. Backup any data you don't want to lose.
