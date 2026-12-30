@@ -32,6 +32,9 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <math.h>
+#include <poll.h>
+#include <pthread.h>
+#include "pdf_share.h"
 
 #define APP_TITLE "ShredOS Parallel Nwipe Manager V1.1"
 #define MAX_DRIVES 128
@@ -69,7 +72,7 @@ typedef struct {
     char serial[128];       /* e.g. VGD88464 */
     char info[256];         /* Formatted TUI column: Size, Model / Serial */
     char progress[256];     /* Latest parsed nwipe progress line */
-    char log_path[512];     /* Per-drive log file path */
+    char log_path[PATH_MAX + 64];     /* Per-drive log file path */
     pid_t pid;
     DriveState state;
     int exit_code;
@@ -93,8 +96,11 @@ static bool show_by_path     = false;
 static char extra_args[16][64];
 static int extra_arg_count = 0;
 
-static char log_dir[256];
+static char log_dir[PATH_MAX];
+static PdfShareCtx pdf_ctx;
 static DriveSlot drives[MAX_DRIVES];
+static pthread_mutex_t drives_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_http_sock = -1;
 static char protected_disks[32][32];
 static int protected_count = 0;
 static volatile sig_atomic_t keep_running = 1;
@@ -1447,7 +1453,7 @@ static void scan_available_disks(char avail_names[][32],
     *count = new_count;
 }
 
-static void step1_drive_selection(int nl_sock, int http_sock) {
+static void step1_drive_selection(int nl_sock) {
     char avail_names[MAX_DRIVES][32];
     char avail_by_path[MAX_DRIVES][256];
     char avail_info[MAX_DRIVES][256];
@@ -1500,8 +1506,6 @@ static void step1_drive_selection(int nl_sock, int http_sock) {
         int list_top = 5;
         int list_h = rows - list_top - 2;
         if (list_h < 6) list_h = 6;
-
-        service_http_status(http_sock);
 
         int lines_per_item = show_by_path ? 2 : 1;
         int inner_rows = list_h - 5;
@@ -1754,7 +1758,7 @@ static void process_netlink_events(int nl_sock) {
 /* ============================================================================
  * Step 2: Live Monitoring & Hot-Plug Dashboard Loop (Scrollable Panes / Headless)
  * ============================================================================ */
-static void step2_monitor_dashboard(int nl_sock, int http_sock) {
+static void step2_monitor_dashboard(int nl_sock) {
     time_t last_poll = 0;
     int active_offset = 0;
     int ready_offset = 0;
@@ -1762,8 +1766,6 @@ static void step2_monitor_dashboard(int nl_sock, int http_sock) {
 
     while (keep_running) {
         process_netlink_events(nl_sock);
-
-        service_http_status(http_sock);
 
         time_t now = time(NULL);
         if (now - last_poll >= POLL_INTERVAL_SEC) {
@@ -2199,6 +2201,14 @@ static char *build_status_json(size_t *out_len) {
                       uuid, sizeof(uuid),
                       serial, sizeof(serial));
 
+    /* Copy drives[] under the mutex so the TUI thread is never blocked */
+    DriveSlot snap[MAX_DRIVES];
+    bool use_by_path;
+    pthread_mutex_lock(&drives_mutex);
+    memcpy(snap, drives, sizeof(snap));
+    use_by_path = show_by_path;
+    pthread_mutex_unlock(&drives_mutex);
+
     int wiping_count = 0;
     int ready_ok_count = 0;
     int ready_fail_count = 0;
@@ -2206,17 +2216,17 @@ static char *build_status_json(size_t *out_len) {
     int pct_samples = 0;
 
     for (int i = 0; i < MAX_DRIVES; i++) {
-        if (drives[i].state == STATE_STARTING ||
-            drives[i].state == STATE_INIT_PRNG ||
-            drives[i].state == STATE_WIPING) {
+        if (snap[i].state == STATE_STARTING ||
+            snap[i].state == STATE_INIT_PRNG ||
+            snap[i].state == STATE_WIPING) {
             wiping_count++;
-            pct_sum += extract_progress_pct(drives[i].progress);
-            pct_samples++;
-        } else if (drives[i].state == STATE_COMPLETED) {
-            ready_ok_count++;
-        } else if (drives[i].state == STATE_FAILED) {
-            ready_fail_count++;
-        }
+        pct_sum += extract_progress_pct(snap[i].progress);
+        pct_samples++;
+            } else if (snap[i].state == STATE_COMPLETED) {
+                ready_ok_count++;
+            } else if (snap[i].state == STATE_FAILED) {
+                ready_fail_count++;
+            }
     }
 
     const char *overall_state = "idle";
@@ -2247,37 +2257,38 @@ static char *build_status_json(size_t *out_len) {
     fprintf(mem, "  \"drives_wiping\": %d,\n", wiping_count);
     fprintf(mem, "  \"drives_ready_ok\": %d,\n", ready_ok_count);
     fprintf(mem, "  \"drives_ready_failed\": %d,\n", ready_fail_count);
+    fprintf(mem, "  \"pdfs_available\": %d,\n", pdf_share_count_unsent(&pdf_ctx, "json"));
     fputs("  \"drives\": [\n", mem);
 
     bool first_drive = true;
     for (int i = 0; i < MAX_DRIVES; i++) {
-        if (drives[i].state == STATE_UNUSED) continue;
+        if (snap[i].state == STATE_UNUSED) continue;
 
         if (!first_drive) {
             fputs(",\n", mem);
         }
         first_drive = false;
 
-        const char *bay_label = (show_by_path && drives[i].by_path[0] != '\0')
-        ? drives[i].by_path
-        : drives[i].dev_name;
+        const char *bay_label = (use_by_path && snap[i].by_path[0] != '\0')
+        ? snap[i].by_path
+        : snap[i].dev_name;
 
         char status_buf[320];
-        if (drives[i].state == STATE_COMPLETED) {
+        if (snap[i].state == STATE_COMPLETED) {
             snprintf(status_buf, sizeof(status_buf), "Ready - Succeeded");
-        } else if (drives[i].state == STATE_FAILED) {
-            snprintf(status_buf, sizeof(status_buf), "Ready - Failed (exit %d)", drives[i].exit_code);
-        } else if (drives[i].progress[0] != '\0') {
-            snprintf(status_buf, sizeof(status_buf), "%s", drives[i].progress);
+        } else if (snap[i].state == STATE_FAILED) {
+            snprintf(status_buf, sizeof(status_buf), "Ready - Failed (exit %d)", snap[i].exit_code);
+        } else if (snap[i].progress[0] != '\0') {
+            snprintf(status_buf, sizeof(status_buf), "%s", snap[i].progress);
         } else {
             snprintf(status_buf, sizeof(status_buf), "Wiping");
         }
 
         fputs("    {\n", mem);
         fputs("      \"bay\": ", mem); json_escape_str(mem, bay_label); fputs(",\n", mem);
-        fputs("      \"size\": ", mem); json_escape_str(mem, drives[i].size); fputs(",\n", mem);
-        fputs("      \"model\": ", mem); json_escape_str(mem, drives[i].model); fputs(",\n", mem);
-        fputs("      \"serial\": ", mem); json_escape_str(mem, drives[i].serial); fputs(",\n", mem);
+        fputs("      \"size\": ", mem); json_escape_str(mem, snap[i].size); fputs(",\n", mem);
+        fputs("      \"model\": ", mem); json_escape_str(mem, snap[i].model); fputs(",\n", mem);
+        fputs("      \"serial\": ", mem); json_escape_str(mem, snap[i].serial); fputs(",\n", mem);
         fputs("      \"status\": ", mem); json_escape_str(mem, status_buf); fputs("\n", mem);
         fputs("    }", mem);
     }
@@ -2361,6 +2372,11 @@ static void service_http_status(int listen_fd) {
             break;
         }
 
+        /* Prevent a stalled client from blocking other HTTP requests */
+        struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
+        setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
         char req_buf[1024];
         ssize_t rlen = recv(client_fd, req_buf, sizeof(req_buf) - 1, 0);
         if (rlen > 0) {
@@ -2368,6 +2384,11 @@ static void service_http_status(int listen_fd) {
             char method[16] = {0};
             char path[256] = {0};
             sscanf(req_buf, "%15s %255s", method, path);
+
+            if (pdf_share_handle_http(&pdf_ctx, client_fd, method, path, "json")) {
+                close(client_fd);
+                continue;
+            }
 
             if (strcmp(method, "GET") != 0) {
                 const char *msg = "{\"error\":\"method_not_allowed\"}";
@@ -2394,6 +2415,20 @@ static void service_http_status(int listen_fd) {
 
         close(client_fd);
     }
+}
+
+static void *http_server_thread(void *arg) {
+    (void)arg;
+    struct pollfd pfd = { .fd = g_http_sock, .events = POLLIN };
+
+    while (keep_running) {
+        int pr = poll(&pfd, 1, 200); /* Wake every 200 ms to check keep_running */
+        if (pr <= 0) continue;
+        if (pfd.revents & POLLIN) {
+            service_http_status(g_http_sock);
+        }
+    }
+    return NULL;
 }
 
 static void check_font_script(void) {
@@ -2443,20 +2478,37 @@ int main(int argc, char **argv) {
     char ts[32];
     strftime(ts, sizeof(ts), "%Y%m%d_%H%M%S", &tm_info);
 
-    if (access("/boot", W_OK) == 0) {
-        snprintf(log_dir, sizeof(log_dir), "/boot/nwipe_batch_%s", ts);
+    char cwd[PATH_MAX - 64];
+    const char *pdf_dir = "/tmp";
+    if (getcwd(cwd, sizeof(cwd)) != NULL && access(cwd, W_OK) == 0) {
+        snprintf(log_dir, sizeof(log_dir), "%s/nwipe_batch_%s", cwd, ts);
+        pdf_dir = cwd;
     } else {
         snprintf(log_dir, sizeof(log_dir), "/tmp/nwipe_batch_%s", ts);
     }
     mkdir(log_dir, 0755);
+    if (pdf_share_init(&pdf_ctx, pdf_dir) != 0) {
+        fprintf(stderr, "Warning: pdf_share_init failed for %s: %s\n",
+                pdf_dir, strerror(errno));
+    }
 
     detect_protected_disks();
     check_font_script();
     int nl_sock = open_udev_netlink();
     int http_sock = open_http_status_socket(HTTP_STATUS_PORT);
+    pthread_t http_tid;
+    bool http_thread_started = false;
     if (http_sock < 0) {
         fprintf(stderr, "Warning: could not bind HTTP status port %d: %s\n",
                 HTTP_STATUS_PORT, strerror(errno));
+    } else {
+        g_http_sock = http_sock;
+        if (pthread_create(&http_tid, NULL, http_server_thread, NULL) == 0) {
+            http_thread_started = true;
+        } else {
+            fprintf(stderr, "Warning: could not start HTTP server thread: %s\n",
+                    strerror(errno));
+        }
     }
 
     if (!opt_notui) {
@@ -2476,12 +2528,12 @@ int main(int argc, char **argv) {
     } else {
         step0_startup_countdown();
         if (keep_running) {
-            step1_drive_selection(nl_sock, http_sock);
+            step1_drive_selection(nl_sock);
         }
     }
 
     if (keep_running) {
-        step2_monitor_dashboard(nl_sock, http_sock);
+        step2_monitor_dashboard(nl_sock);
     }
 
     if (!opt_notui) {
@@ -2500,6 +2552,10 @@ int main(int argc, char **argv) {
     }
 
     terminate_all_wipes();
+
+    if (http_thread_started) {
+        pthread_join(http_tid, NULL);
+    }
 
     if (!opt_notui) {
         endwin();

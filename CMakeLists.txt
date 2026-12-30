@@ -11,11 +11,22 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
 find_package(Curses REQUIRED)
+find_package(Threads REQUIRED)
 
-add_executable(hotplug hotplug.c)
+add_executable(hotplug
+    hotplug.c
+    pdf_share.c
+    pdf_share.h
+)
 
-target_include_directories(hotplug PRIVATE ${CURSES_INCLUDE_DIR})
-target_link_libraries(hotplug PRIVATE ${CURSES_LIBRARIES})
+target_include_directories(hotplug PRIVATE
+    ${CURSES_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+target_link_libraries(hotplug PRIVATE
+    ${CURSES_LIBRARIES}
+    Threads::Threads
+)
 
 # Apply your existing strict warning flags and -O2 optimization
 target_compile_options(hotplug PRIVATE
